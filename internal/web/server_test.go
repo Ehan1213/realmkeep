@@ -15,6 +15,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -170,15 +171,35 @@ func (f *fakeDockerRunner) PullImage(_ context.Context, _ string) (string, error
 }
 
 type fakeAnsibleRunner struct {
-	runs int
+	mu       sync.Mutex
+	runs     int
+	requests []core.ProvisionRequest
 }
 
-func (a *fakeAnsibleRunner) Run(_ context.Context, _ core.ProvisionRequest, out io.Writer) (*core.ProvisionResult, error) {
+func (a *fakeAnsibleRunner) Run(_ context.Context, req core.ProvisionRequest, out io.Writer) (*core.ProvisionResult, error) {
+	a.mu.Lock()
 	a.runs++
+	a.requests = append(a.requests, req)
+	a.mu.Unlock()
 	if out != nil {
 		_, _ = io.WriteString(out, "TASK [firewall : enable ufw]\nPLAY RECAP : ok=3 changed=1 failed=0\n")
 	}
 	return &core.ProvisionResult{Succeeded: true, Changed: 1, Failed: 0}, nil
+}
+
+func (a *fakeAnsibleRunner) runCount() int {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.runs
+}
+
+func (a *fakeAnsibleRunner) lastRequest() core.ProvisionRequest {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if len(a.requests) == 0 {
+		return core.ProvisionRequest{}
+	}
+	return a.requests[len(a.requests)-1]
 }
 
 func (a *fakeAnsibleRunner) CleanupKeys(_ context.Context) error { return nil }
@@ -531,8 +552,24 @@ func TestSetupGateAndWizard(t *testing.T) {
 	if recProv.Code != http.StatusSeeOther {
 		t.Fatalf("expected 303 on provision, got %d", recProv.Code)
 	}
-	if h.ansible.runs != 1 {
-		t.Fatalf("expected ansible runner called once, got %d", h.ansible.runs)
+	if h.ansible.runCount() != 1 {
+		t.Fatalf("expected ansible runner called once, got %d", h.ansible.runCount())
+	}
+	setupProvReq := h.ansible.lastRequest()
+	if setupProvReq.ExtraVars["realmkeep_data_path"] != filepath.Join(h.tmpDir, "games") {
+		t.Fatalf("expected realmkeep_data_path=%q, got %#v", filepath.Join(h.tmpDir, "games"), setupProvReq.ExtraVars["realmkeep_data_path"])
+	}
+	if setupProvReq.ExtraVars["realmkeep_backup_path"] != filepath.Join(h.tmpDir, "backups") {
+		t.Fatalf("expected realmkeep_backup_path=%q, got %#v", filepath.Join(h.tmpDir, "backups"), setupProvReq.ExtraVars["realmkeep_backup_path"])
+	}
+	if setupProvReq.ExtraVars["realmkeep_web_port"] != 8080 {
+		t.Fatalf("expected default realmkeep_web_port=8080, got %#v", setupProvReq.ExtraVars["realmkeep_web_port"])
+	}
+	if setupProvReq.ExtraVars["realmkeep_enable_tailscale"] != true {
+		t.Fatalf("expected realmkeep_enable_tailscale=true, got %#v", setupProvReq.ExtraVars["realmkeep_enable_tailscale"])
+	}
+	if setupProvReq.ExtraVars["realmkeep_ddns_domain"] != "play.example.com" {
+		t.Fatalf("expected realmkeep_ddns_domain=play.example.com, got %#v", setupProvReq.ExtraVars["realmkeep_ddns_domain"])
 	}
 	loc := recProv.Header().Get("Location")
 	_, runParam, ok := strings.Cut(loc, "run=")
@@ -1156,6 +1193,123 @@ func TestNetworkProvisionFromDashboardAndSSE(t *testing.T) {
 	if recSSE.Code != http.StatusOK || !strings.Contains(recSSE.Body.String(), "event: done") {
 		t.Fatalf("expected 200 SSE stream with done event, status=%d body=%s", recSSE.Code, recSSE.Body.String())
 	}
+}
+
+func TestProvisionExtraVarsSetupAndNetwork(t *testing.T) {
+	h := newTestHarness(t)
+	// Replace server with an explicit non-default listen port to verify addr port parsing.
+	h.srv = web.NewServerWithDeps("0.0.0.0:9090", "v1.0.0-test", h.svc, web.WebDeps{
+		HostID:         "local",
+		Doctor:         h.doctor,
+		EventTickEvery: 20 * time.Millisecond,
+	})
+	cookie := h.seedCompletedSetup("pw123456")
+
+	ctx := context.Background()
+	actor := core.Actor{Type: core.ActorSystem, ID: "test"}
+	if err := h.svc.SetSetting(ctx, actor, core.Setting{Key: "network.tailscale_enabled", Value: "true"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.svc.SetSetting(ctx, actor, core.Setting{Key: "network.ddns_domain", Value: "games.example.org"}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Allocate both public and loopback ports; loopback ports must be excluded from realmkeep_allowed_ports.
+	inst, _, err := h.svc.DeployInstance(ctx, actor, core.DeployInstanceRequest{
+		HostID:      "local",
+		Slug:        "prov-mc",
+		GameID:      "minecraft",
+		DisplayName: "Provision MC",
+	})
+	if err != nil {
+		t.Fatalf("DeployInstance: %v", err)
+	}
+	if err := h.store.AllocatePort(ctx, &core.PortAllocation{
+		HostID:        "local",
+		InstanceID:    inst.ID,
+		Purpose:       "query",
+		Protocol:      "udp",
+		HostPort:      25566,
+		ContainerPort: 25566,
+		BindAddr:      "0.0.0.0",
+	}); err != nil {
+		t.Fatalf("AllocatePort udp: %v", err)
+	}
+	if err := h.store.AllocatePort(ctx, &core.PortAllocation{
+		HostID:        "local",
+		InstanceID:    inst.ID,
+		Purpose:       "internal-v6",
+		Protocol:      "tcp",
+		HostPort:      25576,
+		ContainerPort: 25576,
+		BindAddr:      "::1",
+	}); err != nil {
+		t.Fatalf("AllocatePort ::1: %v", err)
+	}
+
+	wantAllowed := []map[string]any{
+		{"port": 25565, "proto": "tcp", "comment": "game"},
+		{"port": 25566, "proto": "udp", "comment": "query"},
+	}
+
+	assertExtraVars := func(t *testing.T, req core.ProvisionRequest, wantTS bool, wantDDNS string) {
+		t.Helper()
+		if req.Playbook != "site.yml" || req.HostID != "local" {
+			t.Fatalf("unexpected ProvisionRequest header: %+v", req)
+		}
+		ev := req.ExtraVars
+		if ev["realmkeep_data_path"] != filepath.Join(h.tmpDir, "games") {
+			t.Fatalf("realmkeep_data_path mismatch: got %#v", ev["realmkeep_data_path"])
+		}
+		if ev["realmkeep_backup_path"] != filepath.Join(h.tmpDir, "backups") {
+			t.Fatalf("realmkeep_backup_path mismatch: got %#v", ev["realmkeep_backup_path"])
+		}
+		if ev["realmkeep_web_port"] != 9090 {
+			t.Fatalf("realmkeep_web_port mismatch: got %#v, want 9090", ev["realmkeep_web_port"])
+		}
+		if ev["realmkeep_enable_tailscale"] != wantTS {
+			t.Fatalf("realmkeep_enable_tailscale mismatch: got %#v, want %v", ev["realmkeep_enable_tailscale"], wantTS)
+		}
+		if ev["realmkeep_ddns_domain"] != wantDDNS {
+			t.Fatalf("realmkeep_ddns_domain mismatch: got %#v, want %q", ev["realmkeep_ddns_domain"], wantDDNS)
+		}
+		if !reflect.DeepEqual(ev["realmkeep_allowed_ports"], wantAllowed) {
+			t.Fatalf("realmkeep_allowed_ports mismatch:\n got: %#v\nwant: %#v", ev["realmkeep_allowed_ports"], wantAllowed)
+		}
+	}
+
+	// 1. POST /setup/provision populates ExtraVars accurately.
+	reqSetup := httptest.NewRequest(http.MethodPost, "/setup/provision", nil)
+	reqSetup.AddCookie(cookie)
+	recSetup := httptest.NewRecorder()
+	h.srv.Handler().ServeHTTP(recSetup, reqSetup)
+	if recSetup.Code != http.StatusSeeOther {
+		t.Fatalf("expected 303 on /setup/provision, got %d", recSetup.Code)
+	}
+	if h.ansible.runCount() != 1 {
+		t.Fatalf("expected 1 ansible run after /setup/provision, got %d", h.ansible.runCount())
+	}
+	assertExtraVars(t, h.ansible.lastRequest(), true, "games.example.org")
+
+	// 2. Update settings and trigger POST /network/provision.
+	if err := h.svc.SetSetting(ctx, actor, core.Setting{Key: "network.tailscale_enabled", Value: "false"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.svc.SetSetting(ctx, actor, core.Setting{Key: "network.ddns_domain", Value: ""}); err != nil {
+		t.Fatal(err)
+	}
+
+	reqNet := httptest.NewRequest(http.MethodPost, "/network/provision", nil)
+	reqNet.AddCookie(cookie)
+	recNet := httptest.NewRecorder()
+	h.srv.Handler().ServeHTTP(recNet, reqNet)
+	if recNet.Code != http.StatusSeeOther {
+		t.Fatalf("expected 303 on /network/provision, got %d", recNet.Code)
+	}
+	if h.ansible.runCount() != 2 {
+		t.Fatalf("expected 2 ansible runs after /network/provision, got %d", h.ansible.runCount())
+	}
+	assertExtraVars(t, h.ansible.lastRequest(), false, "")
 }
 
 func buildZipBytes(t *testing.T, files map[string]string) []byte {

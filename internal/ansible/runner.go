@@ -93,8 +93,19 @@ func (r *DisposableRunner) authorizedKeysPath() (string, error) {
 		return r.AuthorizedKeysPath, nil
 	}
 	home, err := os.UserHomeDir()
-	if err != nil {
-		return "", fmt.Errorf("resolve user home dir for authorized_keys: %w", err)
+	if err != nil || strings.TrimSpace(home) == "" {
+		u, uErr := user.Current()
+		if uErr == nil && strings.TrimSpace(u.HomeDir) != "" {
+			home = u.HomeDir
+		} else {
+			if err == nil {
+				err = uErr
+			}
+			if err == nil {
+				err = errors.New("empty home directory")
+			}
+			return "", fmt.Errorf("resolve user home dir for authorized_keys: %w", err)
+		}
 	}
 	return filepath.Join(home, ".ssh", "authorized_keys"), nil
 }
@@ -117,7 +128,7 @@ func (r *DisposableRunner) sshPort() int {
 }
 
 // Run executes an embedded Ansible playbook inside a digest-pinned container over loopback SSH.
-func (r *DisposableRunner) Run(ctx context.Context, req core.ProvisionRequest, out io.Writer) (*core.ProvisionResult, error) {
+func (r *DisposableRunner) Run(ctx context.Context, req core.ProvisionRequest, out io.Writer) (res *core.ProvisionResult, err error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -155,10 +166,9 @@ func (r *DisposableRunner) Run(ctx context.Context, req core.ProvisionRequest, o
 	if err := r.appendAuthorizedKey(authKeysPath, authorizedLine); err != nil {
 		return nil, fmt.Errorf("install ephemeral ssh key: %w", err)
 	}
-	var cleanupErr error
 	defer func() {
 		if rmErr := r.removeAuthorizedKeyMarker(authKeysPath, marker); rmErr != nil {
-			cleanupErr = rmErr
+			err = errors.Join(err, fmt.Errorf("cleanup ephemeral ssh key: %w", rmErr))
 		}
 	}()
 
@@ -184,7 +194,7 @@ func (r *DisposableRunner) Run(ctx context.Context, req core.ProvisionRequest, o
 
 	inventoryPath := filepath.Join(tmpDir, "inventory.ini")
 	inventoryContent := fmt.Sprintf(
-		"[all]\n127.0.0.1 ansible_host=127.0.0.1 ansible_port=%d ansible_user=%s ansible_ssh_private_key_file=/work/id_ed25519 ansible_ssh_common_args='-o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null'\n",
+		"[all]\n127.0.0.1 ansible_host=127.0.0.1 ansible_port=%d ansible_user=%s ansible_ssh_private_key_file=/work/id_ed25519 ansible_ssh_common_args='-o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o IdentitiesOnly=yes -o BatchMode=yes'\n",
 		r.sshPort(),
 		r.sshUser(),
 	)
@@ -209,6 +219,7 @@ func (r *DisposableRunner) Run(ctx context.Context, req core.ProvisionRequest, o
 		"run",
 		"--rm",
 		"--network", "host",
+		"-e", "ANSIBLE_NOCOLOR=1",
 		"-v", tmpDir + ":/work:ro",
 		digest,
 		"ansible-playbook",
@@ -238,7 +249,7 @@ func (r *DisposableRunner) Run(ctx context.Context, req core.ProvisionRequest, o
 	changed, failed := ParsePlayRecap(captured.String())
 	succeeded := execErr == nil && exitCode == 0 && failed == 0
 
-	res := &core.ProvisionResult{
+	res = &core.ProvisionResult{
 		Succeeded: succeeded,
 		Changed:   changed,
 		Failed:    failed,
@@ -246,16 +257,13 @@ func (r *DisposableRunner) Run(ctx context.Context, req core.ProvisionRequest, o
 	}
 
 	if execErr != nil {
-		return res, errors.Join(execErr, cleanupErr)
+		return res, execErr
 	}
 	if exitCode != 0 {
-		return res, errors.Join(fmt.Errorf("ansible container exited with status %d", exitCode), cleanupErr)
+		return res, fmt.Errorf("ansible container exited with status %d", exitCode)
 	}
 	if failed > 0 {
-		return res, errors.Join(fmt.Errorf("ansible playbook reported %d failed/unreachable task(s)", failed), cleanupErr)
-	}
-	if cleanupErr != nil {
-		return res, cleanupErr
+		return res, fmt.Errorf("ansible playbook reported %d failed/unreachable task(s)", failed)
 	}
 	return res, nil
 }

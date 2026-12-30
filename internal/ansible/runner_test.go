@@ -75,6 +75,16 @@ func TestEmbeddedPlaybooksReadable(t *testing.T) {
 	if !strings.Contains(string(fwTasks), "DOCKER-USER") {
 		t.Fatalf("firewall tasks missing DOCKER-USER chain configuration")
 	}
+	if strings.Contains(string(fwTasks), "community.general.ufw") {
+		t.Fatalf("firewall tasks must not depend on community.general.ufw")
+	}
+	sitePlaybook, _ := fs.ReadFile(PlaybooksFS, "playbooks/site.yml")
+	if !strings.Contains(string(sitePlaybook), "/srv/realmkeep/games") {
+		t.Fatalf("site.yml missing /srv/realmkeep/games default data_path")
+	}
+	if !strings.Contains(string(sitePlaybook), "web_port:") {
+		t.Fatalf("site.yml missing web_port variable")
+	}
 }
 
 func TestDisposableRunnerSuccessAndKeyCleanup(t *testing.T) {
@@ -117,7 +127,10 @@ func TestDisposableRunnerSuccessAndKeyCleanup(t *testing.T) {
 					if info, err := os.Stat(filepath.Join(hostWorkDir, "id_ed25519")); err == nil && info.Mode().Perm() == 0o600 {
 						if _, err := os.Stat(filepath.Join(hostWorkDir, "playbooks", "site.yml")); err == nil {
 							inv, _ := os.ReadFile(filepath.Join(hostWorkDir, "inventory.ini"))
-							if strings.Contains(string(inv), "127.0.0.1") && strings.Contains(string(inv), "ansible_port=2222") {
+							if strings.Contains(string(inv), "127.0.0.1") &&
+								strings.Contains(string(inv), "ansible_port=2222") &&
+								strings.Contains(string(inv), "-o IdentitiesOnly=yes") &&
+								strings.Contains(string(inv), "-o BatchMode=yes") {
 								seenMountContents = true
 							}
 						}
@@ -153,6 +166,9 @@ func TestDisposableRunnerSuccessAndKeyCleanup(t *testing.T) {
 	}
 	if !strings.Contains(strings.Join(seenArgs, " "), "--network host") || !strings.Contains(strings.Join(seenArgs, " "), DefaultPinnedImageDigest) {
 		t.Fatalf("missing expected docker args: %v", seenArgs)
+	}
+	if !strings.Contains(strings.Join(seenArgs, " "), "-e ANSIBLE_NOCOLOR=1") {
+		t.Fatalf("missing ANSIBLE_NOCOLOR=1 docker arg: %v", seenArgs)
 	}
 	if !strings.Contains(strings.Join(seenArgs, " "), "--check") || !strings.Contains(strings.Join(seenArgs, " "), "--tags base,firewall") {
 		t.Fatalf("missing check/tags args: %v", seenArgs)
@@ -283,5 +299,47 @@ func TestNewDisposableRunnerEnvOverride(t *testing.T) {
 	r := NewDisposableRunner()
 	if r.PinnedImageDigest != custom {
 		t.Fatalf("got %q, want %q", r.PinnedImageDigest, custom)
+	}
+}
+
+func TestAuthorizedKeysPathFallbackWithoutHomeEnv(t *testing.T) {
+	t.Setenv("HOME", "")
+	r := &DisposableRunner{}
+	p, err := r.authorizedKeysPath()
+	if err != nil {
+		t.Fatalf("expected fallback to user.Current().HomeDir, got error: %v", err)
+	}
+	if !strings.HasSuffix(p, filepath.Join(".ssh", "authorized_keys")) {
+		t.Fatalf("unexpected authorized_keys path: %q", p)
+	}
+}
+
+func TestDisposableRunnerJoinsDeferredCleanupError(t *testing.T) {
+	tmp := t.TempDir()
+	authKeys := filepath.Join(tmp, "authorized_keys")
+
+	runner := &DisposableRunner{
+		PinnedImageDigest:  DefaultPinnedImageDigest,
+		AuthorizedKeysPath: authKeys,
+		ExecFunc: func(_ context.Context, _ string, _ []string, out io.Writer) (int, error) {
+			// Replace authorized_keys file with a directory so deferred cleanup fails.
+			if err := os.Remove(authKeys); err != nil {
+				t.Fatalf("remove authKeys: %v", err)
+			}
+			if err := os.Mkdir(authKeys, 0o700); err != nil {
+				t.Fatalf("mkdir authKeys: %v", err)
+			}
+			_, _ = io.WriteString(out, "PLAY RECAP *********************************************************************\n")
+			_, _ = io.WriteString(out, "127.0.0.1                  : ok=5    changed=0    unreachable=0    failed=0\n")
+			return 0, nil
+		},
+	}
+
+	_, err := runner.Run(context.Background(), core.ProvisionRequest{HostID: "host-1"}, io.Discard)
+	if err == nil {
+		t.Fatalf("expected deferred cleanup error to be returned from Run")
+	}
+	if !strings.Contains(err.Error(), "cleanup ephemeral ssh key") {
+		t.Fatalf("expected cleanup error message, got: %v", err)
 	}
 }

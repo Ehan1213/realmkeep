@@ -15,6 +15,7 @@
     mode: "0644"
     content: |
       {
+        "live-restore": true,
         "log-driver": "json-file",
         "log-opts": {
           "max-size": "10m",
@@ -23,15 +24,61 @@
       }
   register: docker_daemon_json
 
+- name: Ensure docker group exists
+  ansible.builtin.group:
+    name: docker
+    state: present
+
 - name: Add realmkeep user to docker group
   ansible.builtin.user:
     name: "{{ realmkeep_user }}"
     groups: docker
     append: true
 
-- name: Restart Docker daemon when daemon.json changed
+- name: Check if docker systemd service is installed
+  ansible.builtin.command:
+    argv:
+      - systemctl
+      - cat
+      - docker.service
+  register: docker_service_unit
+  changed_when: false
+  failed_when: false
+  check_mode: false
+
+- name: Ensure docker service is enabled
   ansible.builtin.systemd:
-    name: docker
-    state: restarted
+    name: docker.service
     enabled: true
-  when: docker_daemon_json.changed
+  when:
+    - not ansible_check_mode
+    - docker_service_unit.rc == 0
+
+- name: Check if docker service is currently active
+  ansible.builtin.command:
+    argv:
+      - systemctl
+      - is-active
+      - docker.service
+  register: docker_service_active
+  changed_when: false
+  failed_when: false
+  check_mode: false
+  when:
+    - docker_daemon_json.changed
+    - not ansible_check_mode
+    - docker_service_unit.rc == 0
+
+- name: Reload Docker daemon safely when daemon.json changed
+  ansible.builtin.shell: |
+    set -euo pipefail
+    if ! systemctl reload docker.service; then
+      systemd-run --no-block --on-active=5s systemctl restart docker.service
+    fi
+  args:
+    executable: /bin/bash
+  when:
+    - docker_daemon_json.changed
+    - not ansible_check_mode
+    - docker_service_unit.rc == 0
+    - docker_service_active.rc == 0

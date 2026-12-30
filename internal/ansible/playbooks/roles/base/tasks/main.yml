@@ -1,18 +1,80 @@
 ---
-- name: Ensure realmkeep group exists with GID 1000
+- name: Check if realmkeep group already exists
+  ansible.builtin.command:
+    argv:
+      - getent
+      - group
+      - "{{ realmkeep_user }}"
+  register: realmkeep_group_check
+  changed_when: false
+  failed_when: false
+  check_mode: false
+
+- name: Check if desired realmkeep GID is already in use
+  ansible.builtin.command:
+    argv:
+      - getent
+      - group
+      - "{{ realmkeep_gid | string }}"
+  register: realmkeep_gid_check
+  changed_when: false
+  failed_when: false
+  check_mode: false
+
+- name: Ensure realmkeep group exists
   ansible.builtin.group:
     name: "{{ realmkeep_user }}"
-    gid: "{{ realmkeep_gid }}"
+    gid: "{{ realmkeep_gid if (realmkeep_group_check.rc != 0 and realmkeep_gid_check.rc != 0) else omit }}"
     state: present
 
-- name: Ensure realmkeep user exists with UID 1000
+- name: Check if realmkeep user already exists
+  ansible.builtin.command:
+    argv:
+      - getent
+      - passwd
+      - "{{ realmkeep_user }}"
+  register: realmkeep_user_check
+  changed_when: false
+  failed_when: false
+  check_mode: false
+
+- name: Check if desired realmkeep UID is already in use
+  ansible.builtin.command:
+    argv:
+      - getent
+      - passwd
+      - "{{ realmkeep_uid | string }}"
+  register: realmkeep_uid_check
+  changed_when: false
+  failed_when: false
+  check_mode: false
+
+- name: Ensure realmkeep user exists
   ansible.builtin.user:
     name: "{{ realmkeep_user }}"
-    uid: "{{ realmkeep_uid }}"
+    uid: "{{ realmkeep_uid if (realmkeep_user_check.rc != 0 and realmkeep_uid_check.rc != 0) else omit }}"
     group: "{{ realmkeep_user }}"
     shell: /bin/bash
     create_home: true
     state: present
+
+- name: Check if baseline system packages are already installed
+  ansible.builtin.command:
+    argv:
+      - dpkg-query
+      - -W
+      - '-f=${db:Status-Status}\n'
+      - ca-certificates
+      - curl
+      - gnupg
+      - iptables
+      - openssh-server
+      - smartmontools
+      - ufw
+  register: baseline_pkgs_check
+  changed_when: false
+  failed_when: false
+  check_mode: false
 
 - name: Install baseline system packages
   ansible.builtin.apt:
@@ -26,6 +88,8 @@
       - ufw
     state: present
     update_cache: true
+    cache_valid_time: 3600
+  when: baseline_pkgs_check.rc != 0 or (baseline_pkgs_check.stdout_lines | difference(['installed']) | length) > 0
 
 - name: Create realmkeep configuration and state directories
   ansible.builtin.file:

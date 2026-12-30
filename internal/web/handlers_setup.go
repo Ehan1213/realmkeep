@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"strconv"
 	"strings"
@@ -303,13 +304,17 @@ func (s *Server) handleSetupPost(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) startProvisionRun(ctx context.Context) (string, *provisionStream) {
 	hostID := s.targetHostID(ctx)
-	if _, err := s.resolveHost(ctx); errors.Is(err, core.ErrNotFound) {
-		_ = s.svc.RegisterHost(ctx, webActor(), &core.Host{
+	host, err := s.resolveHost(ctx)
+	if errors.Is(err, core.ErrNotFound) {
+		host = &core.Host{
 			ID:      hostID,
 			Name:    hostID,
 			IsLocal: true,
-		})
+		}
+		_ = s.svc.RegisterHost(ctx, webActor(), host)
 	}
+
+	extraVars := s.buildProvisionExtraVars(ctx, hostID, host)
 
 	runID := randomRunID()
 	ps := newProvisionStream()
@@ -326,8 +331,9 @@ func (s *Server) startProvisionRun(ctx context.Context) (string, *provisionStrea
 		var buf bytes.Buffer
 		mw := io.MultiWriter(ps, &buf)
 		res, err := s.svc.ProvisionHost(provCtx, webActor(), core.ProvisionRequest{
-			HostID:   hostID,
-			Playbook: "site.yml",
+			HostID:    hostID,
+			Playbook:  "site.yml",
+			ExtraVars: extraVars,
 		}, mw)
 		if err == nil && res != nil && !res.Succeeded {
 			err = fmt.Errorf("provisioning finished with %d failure(s)", res.Failed)
@@ -347,6 +353,66 @@ func (s *Server) startProvisionRun(ctx context.Context) (string, *provisionStrea
 	case <-time.After(150 * time.Millisecond):
 	}
 	return runID, ps
+}
+
+func (s *Server) buildProvisionExtraVars(ctx context.Context, hostID string, host *core.Host) map[string]any {
+	extraVars := make(map[string]any)
+
+	if host != nil {
+		if dp := strings.TrimSpace(host.DataPath); dp != "" {
+			extraVars["realmkeep_data_path"] = dp
+		}
+		if bp := strings.TrimSpace(host.BackupPath); bp != "" {
+			extraVars["realmkeep_backup_path"] = bp
+		}
+	}
+
+	if webPort := parseWebListenPort(s.addr); webPort > 0 {
+		extraVars["realmkeep_web_port"] = webPort
+	}
+
+	allowedPorts := make([]map[string]any, 0)
+	if s.svc != nil && s.svc.Store() != nil {
+		if ports, err := s.svc.Store().ListPorts(ctx, hostID); err == nil {
+			for _, p := range ports {
+				bindAddr := strings.TrimSpace(p.BindAddr)
+				if bindAddr == "127.0.0.1" || bindAddr == "::1" || p.HostPort <= 0 {
+					continue
+				}
+				proto := strings.ToLower(strings.TrimSpace(p.Protocol))
+				if proto == "" {
+					proto = "tcp"
+				}
+				allowedPorts = append(allowedPorts, map[string]any{
+					"port":    p.HostPort,
+					"proto":   proto,
+					"comment": p.Purpose,
+				})
+			}
+		}
+	}
+	extraVars["realmkeep_allowed_ports"] = allowedPorts
+
+	extraVars["realmkeep_enable_tailscale"] = strings.EqualFold(strings.TrimSpace(s.getSettingValue(ctx, "network.tailscale_enabled")), "true")
+	extraVars["realmkeep_ddns_domain"] = strings.TrimSpace(s.getSettingValue(ctx, "network.ddns_domain"))
+
+	return extraVars
+}
+
+func parseWebListenPort(addr string) int {
+	trimmed := strings.TrimSpace(addr)
+	if trimmed == "" {
+		return 8080
+	}
+	_, portStr, err := net.SplitHostPort(trimmed)
+	if err != nil {
+		return 8080
+	}
+	port, err := strconv.Atoi(portStr)
+	if err != nil || port <= 0 || port > 65535 {
+		return 8080
+	}
+	return port
 }
 
 func (s *Server) handleSetupProvisionPost(w http.ResponseWriter, r *http.Request) {

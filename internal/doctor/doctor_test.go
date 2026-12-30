@@ -242,6 +242,257 @@ ufw-user-forward  all  --  0.0.0.0/0            0.0.0.0/0
 			t.Fatalf("expected UFW inactive issue, got %+v", chk)
 		}
 	})
+
+	t.Run("iptables_save_ordered_rules_pass", func(t *testing.T) {
+		var iptArgs []string
+		fw := &UFWFirewall{
+			CmdFunc: func(_ context.Context, name string, args ...string) ([]byte, []byte, int, error) {
+				if name == "ufw" {
+					return []byte("Status: active\n"), nil, 0, nil
+				}
+				iptArgs = append([]string(nil), args...)
+				return []byte(`-N DOCKER-USER
+-A DOCKER-USER -m conntrack --ctstate RELATED,ESTABLISHED -j RETURN
+-A DOCKER-USER -i lo -j RETURN
+-A DOCKER-USER -i docker0 -j RETURN
+-A DOCKER-USER -i br-+ -j RETURN
+-A DOCKER-USER -m comment --comment "realmkeep-docker-isolation" -j DROP
+`), nil, 0, nil
+			},
+		}
+		chk, err := fw.VerifyDockerUserChain(ctx)
+		if err != nil {
+			t.Fatalf("unexpected err: %v", err)
+		}
+		if !reflect.DeepEqual(iptArgs, []string{"-S", "DOCKER-USER"}) {
+			t.Fatalf("expected iptables -S DOCKER-USER to be preferred, got %v", iptArgs)
+		}
+		if !chk.UFWActive || !chk.DockerUserExists || len(chk.Issues) != 0 {
+			t.Fatalf("expected healthy firewall check, got %+v", chk)
+		}
+	})
+
+	t.Run("iptables_save_bare_return_before_drop_fails", func(t *testing.T) {
+		fw := &UFWFirewall{
+			CmdFunc: func(_ context.Context, name string, _ ...string) ([]byte, []byte, int, error) {
+				if name == "ufw" {
+					return []byte("Status: active\n"), nil, 0, nil
+				}
+				return []byte(`-N DOCKER-USER
+-A DOCKER-USER -j RETURN
+-A DOCKER-USER -m comment --comment "realmkeep-docker-isolation" -j DROP
+`), nil, 0, nil
+			},
+		}
+		chk, err := fw.VerifyDockerUserChain(ctx)
+		if err != nil {
+			t.Fatalf("unexpected err: %v", err)
+		}
+		if !chk.DockerUserExists || len(chk.Issues) == 0 {
+			t.Fatalf("expected failure when bare RETURN precedes DROP, got %+v", chk)
+		}
+	})
+
+	t.Run("iptables_save_comment_only_return_before_drop_fails", func(t *testing.T) {
+		fw := &UFWFirewall{
+			CmdFunc: func(_ context.Context, name string, _ ...string) ([]byte, []byte, int, error) {
+				if name == "ufw" {
+					return []byte("Status: active\n"), nil, 0, nil
+				}
+				return []byte(`-N DOCKER-USER
+-A DOCKER-USER -m conntrack --ctstate RELATED,ESTABLISHED -j RETURN
+-A DOCKER-USER -m comment --comment "docker default" -j RETURN
+-A DOCKER-USER -m comment --comment "realmkeep-docker-isolation" -j DROP
+`), nil, 0, nil
+			},
+		}
+		chk, err := fw.VerifyDockerUserChain(ctx)
+		if err != nil {
+			t.Fatalf("unexpected err: %v", err)
+		}
+		if !chk.DockerUserExists || len(chk.Issues) == 0 {
+			t.Fatalf("expected failure when comment-only catch-all RETURN precedes DROP, got %+v", chk)
+		}
+	})
+
+	t.Run("iptables_save_ctstate_return_only_fails", func(t *testing.T) {
+		fw := &UFWFirewall{
+			CmdFunc: func(_ context.Context, name string, _ ...string) ([]byte, []byte, int, error) {
+				if name == "ufw" {
+					return []byte("Status: active\n"), nil, 0, nil
+				}
+				return []byte(`-N DOCKER-USER
+-A DOCKER-USER -m conntrack --ctstate RELATED,ESTABLISHED -j RETURN
+-A DOCKER-USER -i lo -j RETURN
+`), nil, 0, nil
+			},
+		}
+		chk, err := fw.VerifyDockerUserChain(ctx)
+		if err != nil {
+			t.Fatalf("unexpected err: %v", err)
+		}
+		if !chk.DockerUserExists || len(chk.Issues) == 0 {
+			t.Fatalf("expected failure when no DROP/REJECT/UFW enforcement rule exists, got %+v", chk)
+		}
+	})
+
+	t.Run("iptables_save_ufw_jump_before_bare_return_passes", func(t *testing.T) {
+		fw := &UFWFirewall{
+			CmdFunc: func(_ context.Context, name string, _ ...string) ([]byte, []byte, int, error) {
+				if name == "ufw" {
+					return []byte("Status: active\n"), nil, 0, nil
+				}
+				return []byte(`-N DOCKER-USER
+-A DOCKER-USER -j ufw-user-forward
+-A DOCKER-USER -j RETURN
+`), nil, 0, nil
+			},
+		}
+		chk, err := fw.VerifyDockerUserChain(ctx)
+		if err != nil {
+			t.Fatalf("unexpected err: %v", err)
+		}
+		if !chk.UFWActive || !chk.DockerUserExists || len(chk.Issues) != 0 {
+			t.Fatalf("expected pass when UFW-* rule precedes bare RETURN, got %+v", chk)
+		}
+	})
+
+	t.Run("iptables_save_reject_passes", func(t *testing.T) {
+		fw := &UFWFirewall{
+			CmdFunc: func(_ context.Context, name string, _ ...string) ([]byte, []byte, int, error) {
+				if name == "ufw" {
+					return []byte("Status: active\n"), nil, 0, nil
+				}
+				return []byte(`-N DOCKER-USER
+-A DOCKER-USER -m conntrack --ctstate RELATED,ESTABLISHED -j RETURN
+-A DOCKER-USER -i eth0 -j REJECT
+`), nil, 0, nil
+			},
+		}
+		chk, err := fw.VerifyDockerUserChain(ctx)
+		if err != nil {
+			t.Fatalf("unexpected err: %v", err)
+		}
+		if !chk.UFWActive || !chk.DockerUserExists || len(chk.Issues) != 0 {
+			t.Fatalf("expected pass with REJECT enforcement rule, got %+v", chk)
+		}
+	})
+
+	t.Run("iptables_save_empty_chain_fails", func(t *testing.T) {
+		fw := &UFWFirewall{
+			CmdFunc: func(_ context.Context, name string, _ ...string) ([]byte, []byte, int, error) {
+				if name == "ufw" {
+					return []byte("Status: active\n"), nil, 0, nil
+				}
+				return []byte("-N DOCKER-USER\n"), nil, 0, nil
+			},
+		}
+		chk, err := fw.VerifyDockerUserChain(ctx)
+		if err != nil {
+			t.Fatalf("unexpected err: %v", err)
+		}
+		if !chk.DockerUserExists || len(chk.Issues) == 0 {
+			t.Fatalf("expected failure for empty DOCKER-USER chain, got %+v", chk)
+		}
+	})
+
+	t.Run("iptables_fallback_to_list_verbose_passes", func(t *testing.T) {
+		var calls [][]string
+		fw := &UFWFirewall{
+			CmdFunc: func(_ context.Context, name string, args ...string) ([]byte, []byte, int, error) {
+				if name == "ufw" {
+					return []byte("Status: active\n"), nil, 0, nil
+				}
+				calls = append(calls, append([]string(nil), args...))
+				if len(args) > 0 && args[0] == "-S" {
+					return nil, []byte("unsupported -S"), 2, errors.New("exit status 2")
+				}
+				return []byte(`Chain DOCKER-USER (1 references)
+ pkts bytes target     prot opt in     out     source               destination
+    0     0 RETURN     all  --  *      *       0.0.0.0/0            0.0.0.0/0            ctstate RELATED,ESTABLISHED
+    0     0 RETURN     all  --  lo     *       0.0.0.0/0            0.0.0.0/0
+    0     0 RETURN     all  --  docker0 *      0.0.0.0/0            0.0.0.0/0
+    0     0 RETURN     all  --  br-+   *       0.0.0.0/0            0.0.0.0/0
+    0     0 DROP       all  --  *      *       0.0.0.0/0            0.0.0.0/0            /* realmkeep-docker-isolation */
+`), nil, 0, nil
+			},
+		}
+		chk, err := fw.VerifyDockerUserChain(ctx)
+		if err != nil {
+			t.Fatalf("unexpected err: %v", err)
+		}
+		if len(calls) != 2 || !reflect.DeepEqual(calls[1], []string{"-L", "DOCKER-USER", "-n", "-v"}) {
+			t.Fatalf("expected fallback to iptables -L DOCKER-USER -n -v, got %v", calls)
+		}
+		if !chk.UFWActive || !chk.DockerUserExists || len(chk.Issues) != 0 {
+			t.Fatalf("expected pass on verbose list fallback, got %+v", chk)
+		}
+	})
+
+	t.Run("iptables_list_non_verbose_bare_return_before_drop_fails", func(t *testing.T) {
+		fw := &UFWFirewall{
+			CmdFunc: func(_ context.Context, name string, _ ...string) ([]byte, []byte, int, error) {
+				if name == "ufw" {
+					return []byte("Status: active\n"), nil, 0, nil
+				}
+				return []byte(`Chain DOCKER-USER (1 references)
+target     prot opt source               destination
+RETURN     all  --  0.0.0.0/0            0.0.0.0/0
+DROP       all  --  0.0.0.0/0            0.0.0.0/0            /* realmkeep-docker-isolation */
+`), nil, 0, nil
+			},
+		}
+		chk, err := fw.VerifyDockerUserChain(ctx)
+		if err != nil {
+			t.Fatalf("unexpected err: %v", err)
+		}
+		if !chk.DockerUserExists || len(chk.Issues) == 0 {
+			t.Fatalf("expected failure when bare RETURN precedes DROP in -L -n output, got %+v", chk)
+		}
+	})
+
+	t.Run("iptables_list_non_verbose_ctstate_only_fails", func(t *testing.T) {
+		fw := &UFWFirewall{
+			CmdFunc: func(_ context.Context, name string, _ ...string) ([]byte, []byte, int, error) {
+				if name == "ufw" {
+					return []byte("Status: active\n"), nil, 0, nil
+				}
+				return []byte(`Chain DOCKER-USER (1 references)
+target     prot opt source               destination
+RETURN     all  --  0.0.0.0/0            0.0.0.0/0            ctstate RELATED,ESTABLISHED
+`), nil, 0, nil
+			},
+		}
+		chk, err := fw.VerifyDockerUserChain(ctx)
+		if err != nil {
+			t.Fatalf("unexpected err: %v", err)
+		}
+		if !chk.DockerUserExists || len(chk.Issues) == 0 {
+			t.Fatalf("expected failure for ctstate RETURN without enforcement rule in -L -n output, got %+v", chk)
+		}
+	})
+
+	t.Run("iptables_list_non_verbose_ctstate_and_drop_passes", func(t *testing.T) {
+		fw := &UFWFirewall{
+			CmdFunc: func(_ context.Context, name string, _ ...string) ([]byte, []byte, int, error) {
+				if name == "ufw" {
+					return []byte("Status: active\n"), nil, 0, nil
+				}
+				return []byte(`Chain DOCKER-USER (1 references)
+target     prot opt source               destination
+RETURN     all  --  0.0.0.0/0            0.0.0.0/0            ctstate RELATED,ESTABLISHED
+DROP       all  --  0.0.0.0/0            0.0.0.0/0            /* realmkeep-docker-isolation */
+`), nil, 0, nil
+			},
+		}
+		chk, err := fw.VerifyDockerUserChain(ctx)
+		if err != nil {
+			t.Fatalf("unexpected err: %v", err)
+		}
+		if !chk.UFWActive || !chk.DockerUserExists || len(chk.Issues) != 0 {
+			t.Fatalf("expected pass for ctstate RETURN followed by DROP in -L -n output, got %+v", chk)
+		}
+	})
 }
 
 func TestRunner_CGNAT(t *testing.T) {

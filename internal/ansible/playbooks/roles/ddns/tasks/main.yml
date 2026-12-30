@@ -8,13 +8,17 @@
     content: |
       #!/usr/bin/env bash
       set -euo pipefail
-      if [[ -n "{{ ddns_update_url }}" ]]; then
-        curl -fsS --max-time 15 "{{ ddns_update_url }}" >/dev/null
+      DDNS_URL='{{ ddns_update_url | replace("'", "'\\''") }}'
+      if [[ -n "$DDNS_URL" ]]; then
+        curl -fsS --max-time 15 "$DDNS_URL" >/dev/null
       fi
+  no_log: true
 
 - name: Configure systemd service for DDNS updates
   ansible.builtin.copy:
     dest: /etc/systemd/system/realmkeep-ddns.service
+    owner: root
+    group: root
     mode: "0644"
     content: |
       [Unit]
@@ -25,10 +29,13 @@
       [Service]
       Type=oneshot
       ExecStart=/usr/local/bin/realmkeep-ddns-update
+  register: ddns_service_unit
 
 - name: Configure systemd timer for periodic DDNS updates
   ansible.builtin.copy:
     dest: /etc/systemd/system/realmkeep-ddns.timer
+    owner: root
+    group: root
     mode: "0644"
     content: |
       [Unit]
@@ -41,10 +48,12 @@
 
       [Install]
       WantedBy=timers.target
+  register: ddns_timer_unit
 
 - name: Enable and start realmkeep-ddns timer
   ansible.builtin.systemd:
     name: realmkeep-ddns.timer
     enabled: true
     state: started
-    daemon_reload: true
+    daemon_reload: "{{ ddns_service_unit.changed or ddns_timer_unit.changed }}"
+  when: not ansible_check_mode

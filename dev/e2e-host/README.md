@@ -21,8 +21,9 @@ This directory provides a Docker-based Ubuntu 24.04 systemd appliance host (`sys
    ```bash
    docker run -d --name realmkeep-host \
      --privileged \
-     --cgroupns=host \
-     -v /sys/fs/cgroup:/sys/fs/cgroup:rw \
+     --cgroupns=private \
+     --tmpfs /run \
+     --tmpfs /run/lock \
      -p 8080:8080 \
      realmkeep/e2e-host:dev
    ```

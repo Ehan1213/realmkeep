@@ -233,7 +233,7 @@ func newHTTPClient(t *testing.T, followRedirects bool) *http.Client {
 	}
 	client := &http.Client{
 		Jar:     jar,
-		Timeout: 10 * time.Second,
+		Timeout: 30 * time.Second,
 	}
 	if !followRedirects {
 		client.CheckRedirect = func(_ *http.Request, _ []*http.Request) error {

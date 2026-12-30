@@ -1,16 +1,16 @@
 ---
-- name: Ensure game data directory exists with UID/GID 1000
+- name: Ensure game data directory exists
   ansible.builtin.file:
     path: "{{ data_path }}"
     state: directory
-    owner: "{{ realmkeep_uid }}"
-    group: "{{ realmkeep_gid }}"
+    owner: "{{ realmkeep_user }}"
+    group: "{{ realmkeep_user }}"
     mode: "0755"
 
-- name: Ensure backup directory exists with UID/GID 1000
+- name: Ensure backup directory exists
   ansible.builtin.file:
     path: "{{ backup_path }}"
     state: directory
-    owner: "{{ realmkeep_uid }}"
-    group: "{{ realmkeep_gid }}"
+    owner: "{{ realmkeep_user }}"
+    group: "{{ realmkeep_user }}"
     mode: "0755"

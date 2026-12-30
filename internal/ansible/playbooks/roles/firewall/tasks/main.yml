@@ -1,86 +1,149 @@
 ---
+- name: Query current UFW status
+  ansible.builtin.command:
+    argv:
+      - ufw
+      - status
+      - verbose
+  register: ufw_status
+  changed_when: false
+  failed_when: false
+  check_mode: false
+
 - name: Set UFW default incoming policy to deny
-  community.general.ufw:
-    direction: incoming
-    policy: deny
+  ansible.builtin.command:
+    argv:
+      - ufw
+      - default
+      - deny
+      - incoming
+  when: "'deny (incoming)' not in ufw_status.stdout"
 
 - name: Set UFW default outgoing policy to allow
-  community.general.ufw:
-    direction: outgoing
-    policy: allow
+  ansible.builtin.command:
+    argv:
+      - ufw
+      - default
+      - allow
+      - outgoing
+  when: "'allow (outgoing)' not in ufw_status.stdout"
 
 - name: Allow SSH traffic through UFW
-  community.general.ufw:
-    rule: allow
-    port: "22"
-    proto: tcp
-    comment: "SSH"
+  ansible.builtin.command:
+    argv:
+      - ufw
+      - allow
+      - "22/tcp"
+      - comment
+      - SSH
+  register: ufw_ssh_rule
+  changed_when: "'Skipping adding existing rule' not in ufw_ssh_rule.stdout and ('Rule added' in ufw_ssh_rule.stdout or 'Rules updated' in ufw_ssh_rule.stdout)"
+
+- name: Allow RealmKeep Web UI port through UFW
+  ansible.builtin.command:
+    argv:
+      - ufw
+      - allow
+      - "{{ web_port | int }}/tcp"
+      - comment
+      - realmkeep-web
+  register: ufw_web_rule
+  changed_when: "'Skipping adding existing rule' not in ufw_web_rule.stdout and ('Rule added' in ufw_web_rule.stdout or 'Rules updated' in ufw_web_rule.stdout)"
+  when: (web_port | int) > 0
 
 - name: Allow configured game ports through UFW
-  community.general.ufw:
-    rule: allow
-    port: "{{ item.port | string }}"
-    proto: "{{ item.proto | default('tcp') }}"
-    comment: "{{ item.comment | default('realmkeep-game') }}"
+  ansible.builtin.command:
+    argv:
+      - ufw
+      - allow
+      - "{{ item.port | string }}/{{ item.proto | default('tcp') }}"
+      - comment
+      - "{{ item.comment | default('realmkeep-game') }}"
   loop: "{{ allowed_ports }}"
+  register: ufw_rule
+  changed_when: "'Skipping adding existing rule' not in ufw_rule.stdout and ('Rule added' in ufw_rule.stdout or 'Rules updated' in ufw_rule.stdout)"
 
 - name: Enable UFW
-  community.general.ufw:
-    state: enabled
-
-- name: Ensure DOCKER-USER iptables chain exists
-  ansible.builtin.command: iptables -N DOCKER-USER
-  register: docker_user_create
-  changed_when: docker_user_create.rc == 0
-  failed_when: docker_user_create.rc != 0 and ('Chain already exists' not in docker_user_create.stderr)
-
-- name: Allow established and related return traffic in DOCKER-USER
-  ansible.builtin.iptables:
-    chain: DOCKER-USER
-    ctstate:
-      - ESTABLISHED
-      - RELATED
-    jump: RETURN
-    action: insert
-    rule_num: 1
-
-- name: Allow loopback traffic in DOCKER-USER
-  ansible.builtin.iptables:
-    chain: DOCKER-USER
-    in_interface: lo
-    jump: RETURN
-
-- name: Drop unsolicited external ingress to Docker containers unless explicitly allowed
-  ansible.builtin.iptables:
-    chain: DOCKER-USER
-    in_interface: "!docker0"
-    jump: DROP
-    comment: "realmkeep-docker-isolation"
+  ansible.builtin.command:
+    argv:
+      - ufw
+      - --force
+      - enable
+  when: "'Status: active' not in ufw_status.stdout"
 
 - name: Ensure DOCKER-USER persistence script exists
   ansible.builtin.copy:
     dest: /usr/local/sbin/realmkeep-docker-user.sh
+    owner: root
+    group: root
     mode: "0755"
     content: |
       #!/usr/bin/env bash
       set -euo pipefail
+
       iptables -N DOCKER-USER 2>/dev/null || true
-      iptables -C DOCKER-USER -m conntrack --ctstate ESTABLISHED,RELATED -j RETURN 2>/dev/null || \
-        iptables -I DOCKER-USER 1 -m conntrack --ctstate ESTABLISHED,RELATED -j RETURN
-      iptables -C DOCKER-USER -i lo -j RETURN 2>/dev/null || \
-        iptables -A DOCKER-USER -i lo -j RETURN
-      iptables -C DOCKER-USER ! -i docker0 -j DROP -m comment --comment "realmkeep-docker-isolation" 2>/dev/null || \
-        iptables -A DOCKER-USER ! -i docker0 -j DROP -m comment --comment "realmkeep-docker-isolation"
+
+      apply_rules() {
+        local chain="$1"
+        iptables -A "$chain" -m conntrack --ctstate RELATED,ESTABLISHED -j RETURN
+        iptables -A "$chain" -i lo -j RETURN
+        iptables -A "$chain" -i docker0 -j RETURN
+        iptables -A "$chain" -i br-+ -j RETURN
+      {% if (web_port | int) > 0 %}
+        iptables -A "$chain" -p tcp --dport {{ web_port | int }} -j RETURN
+      {% endif %}
+      {% for item in allowed_ports %}
+      {% set proto = item.proto | default('tcp') %}
+      {% set port_str = item.port | string %}
+      {% if not ((web_port | int) > 0 and proto == 'tcp' and port_str == (web_port | int | string)) %}
+        iptables -A "$chain" -p {{ proto }} --dport {{ port_str }} -j RETURN
+      {% endif %}
+      {% endfor %}
+        iptables -A "$chain" -m comment --comment "realmkeep-docker-isolation" -j DROP
+      }
+
+      tmp_chain="RK-DU-$$"
+      cleanup() {
+        iptables -F "$tmp_chain" 2>/dev/null || true
+        iptables -X "$tmp_chain" 2>/dev/null || true
+      }
+      trap cleanup EXIT
+
+      iptables -N "$tmp_chain"
+      apply_rules "$tmp_chain"
+
+      desired="$(iptables -S "$tmp_chain" | sed "s/${tmp_chain}/DOCKER-USER/g")"
+      current="$(iptables -S DOCKER-USER)"
+
+      cleanup
+      trap - EXIT
+
+      if [[ "$current" == "$desired" ]]; then
+        echo "UNCHANGED"
+        exit 0
+      fi
+
+      iptables -F DOCKER-USER
+      apply_rules DOCKER-USER
+      echo "CHANGED"
+
+- name: Apply DOCKER-USER iptables isolation rules
+  ansible.builtin.command: /usr/local/sbin/realmkeep-docker-user.sh
+  register: docker_user_apply
+  changed_when: "docker_user_apply.stdout | trim == 'CHANGED'"
+  when: not ansible_check_mode
 
 - name: Install systemd unit to restore DOCKER-USER rules on boot
   ansible.builtin.copy:
     dest: /etc/systemd/system/realmkeep-docker-user.service
+    owner: root
+    group: root
     mode: "0644"
     content: |
       [Unit]
       Description=Realmkeep DOCKER-USER iptables isolation
       After=docker.service ufw.service
-      Requires=docker.service
+      Wants=docker.service
 
       [Service]
       Type=oneshot
@@ -89,9 +152,11 @@
 
       [Install]
       WantedBy=multi-user.target
+  register: docker_user_unit
 
 - name: Enable realmkeep-docker-user service
   ansible.builtin.systemd:
     name: realmkeep-docker-user.service
     enabled: true
-    daemon_reload: true
+    daemon_reload: "{{ docker_user_unit.changed }}"
+  when: not ansible_check_mode

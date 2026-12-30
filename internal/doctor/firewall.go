@@ -235,8 +235,36 @@ func (u *UFWFirewall) VerifyDockerUserChain(ctx context.Context) (*core.Firewall
 		}
 	}
 
-	iptOut, iptErrOut, iptExit, iptErr := u.runCmd(ctx, "iptables", "-L", "DOCKER-USER", "-n")
-	if iptErr != nil || iptExit != 0 {
+	iptCommands := [][]string{
+		{"-S", "DOCKER-USER"},
+		{"-L", "DOCKER-USER", "-n", "-v"},
+		{"-L", "DOCKER-USER", "-n"},
+	}
+	var iptOut []byte
+	var iptErrOut []byte
+	var iptExit int
+	var iptErr error
+	var succeeded bool
+
+	for _, args := range iptCommands {
+		out, errOut, exitCode, err := u.runCmd(ctx, "iptables", args...)
+		if err == nil && exitCode == 0 {
+			iptOut = out
+			succeeded = true
+			break
+		}
+		if iptErr == nil && len(iptErrOut) == 0 && iptExit == 0 {
+			iptOut = out
+			iptErrOut = errOut
+			iptExit = exitCode
+			iptErr = err
+		}
+		if strings.Contains(strings.ToLower(string(errOut)), "no chain") {
+			break
+		}
+	}
+
+	if !succeeded {
 		msg := strings.TrimSpace(string(iptErrOut))
 		if msg == "" {
 			msg = strings.TrimSpace(string(iptOut))
@@ -270,10 +298,66 @@ func isUFWActive(output string) bool {
 	return false
 }
 
+type dockerUserRule struct {
+	target         string
+	isBareCatchAll bool
+}
+
 func inspectDockerUserOutput(output string) (exists bool, hasIsolation bool, reason string) {
+	hasListHeader := false
+	hasSaveLines := false
+
+	for _, rawLine := range strings.Split(output, "\n") {
+		line := strings.TrimSpace(rawLine)
+		if strings.HasPrefix(line, "Chain DOCKER-USER") {
+			hasListHeader = true
+			break
+		}
+		if line == "-N DOCKER-USER" || strings.HasPrefix(line, "-N DOCKER-USER ") ||
+			strings.HasPrefix(line, "-A DOCKER-USER ") || strings.HasPrefix(line, "-P DOCKER-USER ") {
+			hasSaveLines = true
+		}
+	}
+
+	if hasListHeader {
+		return inspectDockerUserListOutput(output)
+	}
+	if hasSaveLines {
+		return inspectDockerUserSaveOutput(output)
+	}
+	return false, false, "DOCKER-USER chain not present"
+}
+
+func inspectDockerUserSaveOutput(output string) (exists bool, hasIsolation bool, reason string) {
+	var rules []dockerUserRule
+	for _, rawLine := range strings.Split(output, "\n") {
+		line := strings.TrimSpace(rawLine)
+		if line == "" {
+			continue
+		}
+		if line == "-N DOCKER-USER" || strings.HasPrefix(line, "-N DOCKER-USER ") || strings.HasPrefix(line, "-P DOCKER-USER ") {
+			exists = true
+			continue
+		}
+		if strings.HasPrefix(line, "-A DOCKER-USER ") {
+			exists = true
+			if rule, ok := parseIptablesSaveRule(line); ok {
+				rules = append(rules, rule)
+			}
+		}
+	}
+
+	if !exists {
+		return false, false, "DOCKER-USER chain not present"
+	}
+	return evaluateDockerUserRules(rules)
+}
+
+func inspectDockerUserListOutput(output string) (exists bool, hasIsolation bool, reason string) {
 	inChain := false
 	seenHeader := false
-	var ruleLines []string
+	verbose := false
+	var rules []dockerUserRule
 
 	for _, rawLine := range strings.Split(output, "\n") {
 		line := strings.TrimSpace(rawLine)
@@ -284,6 +368,7 @@ func inspectDockerUserOutput(output string) (exists bool, hasIsolation bool, rea
 			exists = true
 			inChain = true
 			seenHeader = false
+			verbose = false
 			continue
 		}
 		if strings.HasPrefix(line, "Chain ") {
@@ -295,40 +380,236 @@ func inspectDockerUserOutput(output string) (exists bool, hasIsolation bool, rea
 		if !inChain {
 			continue
 		}
-		if !seenHeader && strings.HasPrefix(strings.ToLower(line), "target") {
-			seenHeader = true
-			continue
+		if !seenHeader {
+			lower := strings.ToLower(line)
+			if strings.HasPrefix(lower, "pkts") {
+				seenHeader = true
+				verbose = true
+				continue
+			}
+			if strings.HasPrefix(lower, "target") {
+				seenHeader = true
+				verbose = false
+				continue
+			}
 		}
-		ruleLines = append(ruleLines, line)
+		if rule, ok := parseIptablesListRule(line, verbose); ok {
+			rules = append(rules, rule)
+		}
 	}
 
 	if !exists {
 		return false, false, "DOCKER-USER chain not present"
 	}
-	if len(ruleLines) == 0 {
+	return evaluateDockerUserRules(rules)
+}
+
+func evaluateDockerUserRules(rules []dockerUserRule) (exists bool, hasIsolation bool, reason string) {
+	if len(rules) == 0 {
 		return true, false, "DOCKER-USER chain has no rules"
 	}
 
-	for _, line := range ruleLines {
-		fields := strings.Fields(line)
-		if len(fields) < 5 {
-			continue
-		}
-		target := strings.ToUpper(fields[0])
-		if target == "DROP" || target == "REJECT" || strings.HasPrefix(target, "UFW-") {
+	for _, rule := range rules {
+		if isEnforcementTarget(rule.target) {
 			return true, true, ""
 		}
-		// Any non-default RETURN rule (e.g., restricted source/dest or extra match)
-		// counts as explicit filtering rather than Docker's bare wildcard RETURN.
-		if target == "RETURN" {
-			src := fields[3]
-			dst := fields[4]
-			isWildcard := (src == "0.0.0.0/0" || src == "::/0") && (dst == "0.0.0.0/0" || dst == "::/0")
-			if !isWildcard || len(fields) > 5 {
-				return true, true, ""
-			}
+		if rule.target == "RETURN" && rule.isBareCatchAll {
+			return true, false, "DOCKER-USER chain has a bare catch-all RETURN rule before any DROP/REJECT/UFW enforcement rule"
 		}
 	}
 
-	return true, false, "DOCKER-USER chain contains only default permissive RETURN without isolation rules"
+	return true, false, "DOCKER-USER chain has no DROP, REJECT, or UFW enforcement rule"
+}
+
+func isEnforcementTarget(target string) bool {
+	t := strings.ToUpper(strings.TrimSpace(target))
+	return t == "DROP" || t == "REJECT" || strings.HasPrefix(t, "UFW-")
+}
+
+func parseIptablesSaveRule(line string) (dockerUserRule, bool) {
+	tokens := splitRuleTokens(line)
+	if len(tokens) < 2 || tokens[0] != "-A" || tokens[1] != "DOCKER-USER" {
+		return dockerUserRule{}, false
+	}
+
+	args := tokens[2:]
+	var target string
+	hasMatch := false
+
+	for i := 0; i < len(args); i++ {
+		tok := args[i]
+		switch tok {
+		case "-j", "--jump", "-g", "--goto":
+			if i+1 < len(args) {
+				target = strings.ToUpper(args[i+1])
+				i++
+			}
+		case "-c", "--set-counters":
+			i += 2
+		case "-m", "--match":
+			if i+1 < len(args) {
+				mod := strings.ToLower(args[i+1])
+				i++
+				if mod == "comment" {
+					continue
+				}
+				hasMatch = true
+			}
+		case "--comment":
+			i++
+		case "-s", "--source", "--src", "-d", "--destination", "--dst":
+			if i+1 < len(args) {
+				val := args[i+1]
+				i++
+				if !isWildcardAddr(val) {
+					hasMatch = true
+				}
+			}
+		case "-p", "--protocol", "--proto":
+			if i+1 < len(args) {
+				val := strings.ToLower(args[i+1])
+				i++
+				if val != "all" && val != "0" {
+					hasMatch = true
+				}
+			}
+		case "-i", "--in-interface", "-o", "--out-interface":
+			if i+1 < len(args) {
+				val := args[i+1]
+				i++
+				if val != "+" && val != "*" {
+					hasMatch = true
+				}
+			}
+		default:
+			hasMatch = true
+		}
+	}
+
+	if target == "" {
+		return dockerUserRule{}, false
+	}
+	return dockerUserRule{
+		target:         target,
+		isBareCatchAll: !hasMatch,
+	}, true
+}
+
+func parseIptablesListRule(line string, verbose bool) (dockerUserRule, bool) {
+	fields := strings.Fields(line)
+	if verbose {
+		if len(fields) < 9 {
+			return dockerUserRule{}, false
+		}
+		target := strings.ToUpper(fields[2])
+		prot := strings.ToLower(fields[3])
+		opt := fields[4]
+		inIf := fields[5]
+		outIf := fields[6]
+		src := fields[7]
+		dst := fields[8]
+		extra := stripCComments(strings.Join(fields[9:], " "))
+		hasMatch := (prot != "all" && prot != "0") ||
+			(opt != "--" && opt != "") ||
+			(inIf != "*" && !strings.EqualFold(inIf, "any")) ||
+			(outIf != "*" && !strings.EqualFold(outIf, "any")) ||
+			!isWildcardAddr(src) ||
+			!isWildcardAddr(dst) ||
+			extra != ""
+		return dockerUserRule{
+			target:         target,
+			isBareCatchAll: !hasMatch,
+		}, true
+	}
+
+	if len(fields) < 5 {
+		return dockerUserRule{}, false
+	}
+	target := strings.ToUpper(fields[0])
+	prot := strings.ToLower(fields[1])
+	opt := fields[2]
+	src := fields[3]
+	dst := fields[4]
+	extra := stripCComments(strings.Join(fields[5:], " "))
+	hasMatch := (prot != "all" && prot != "0") ||
+		(opt != "--" && opt != "") ||
+		!isWildcardAddr(src) ||
+		!isWildcardAddr(dst) ||
+		extra != ""
+	return dockerUserRule{
+		target:         target,
+		isBareCatchAll: !hasMatch,
+	}, true
+}
+
+func isWildcardAddr(addr string) bool {
+	a := strings.ToLower(strings.TrimSpace(addr))
+	return a == "0.0.0.0/0" || a == "::/0" || a == "anywhere" || a == "0.0.0.0/0.0.0.0"
+}
+
+func stripCComments(s string) string {
+	for {
+		start := strings.Index(s, "/*")
+		if start == -1 {
+			break
+		}
+		end := strings.Index(s[start+2:], "*/")
+		if end == -1 {
+			s = s[:start]
+			break
+		}
+		s = s[:start] + " " + s[start+2+end+2:]
+	}
+	return strings.TrimSpace(s)
+}
+
+func splitRuleTokens(line string) []string {
+	var tokens []string
+	var cur strings.Builder
+	inToken := false
+	var quote byte
+	escaped := false
+
+	for i := 0; i < len(line); i++ {
+		c := line[i]
+		if escaped {
+			cur.WriteByte(c)
+			inToken = true
+			escaped = false
+			continue
+		}
+		if c == '\\' && quote != '\'' {
+			escaped = true
+			inToken = true
+			continue
+		}
+		if quote != 0 {
+			if c == quote {
+				quote = 0
+			} else {
+				cur.WriteByte(c)
+			}
+			inToken = true
+			continue
+		}
+		if c == '"' || c == '\'' {
+			quote = c
+			inToken = true
+			continue
+		}
+		if c == ' ' || c == '\t' || c == '\r' || c == '\n' {
+			if inToken {
+				tokens = append(tokens, cur.String())
+				cur.Reset()
+				inToken = false
+			}
+			continue
+		}
+		cur.WriteByte(c)
+		inToken = true
+	}
+	if inToken {
+		tokens = append(tokens, cur.String())
+	}
+	return tokens
 }
