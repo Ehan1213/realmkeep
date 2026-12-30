@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"runtime/debug"
+	"strconv"
 	"strings"
 	"time"
 
@@ -15,7 +17,43 @@ const (
 	customIDWakePrefix = "rk:wake:"
 	customIDJoinPrefix = "rk:join:"
 	commandOpTimeout   = 2 * time.Minute
+	slowAckWarnMs      = 1500
 )
+
+type interactionCtx struct {
+	traceID    string
+	receivedAt time.Time
+	actorID    string
+	guildID    string
+	channelID  string
+	ixType     string // "application_command" or "message_component"
+	targetKey  string // "command" or "custom_id"
+	targetVal  string // command name or custom_id
+	instanceID string
+	hostID     string
+}
+
+func (ix *interactionCtx) baseFields() map[string]string {
+	f := map[string]string{
+		"type":       ix.ixType,
+		"user_id":    ix.actorID,
+		"guild_id":   ix.guildID,
+		"channel_id": ix.channelID,
+	}
+	if ix.targetKey != "" && ix.targetVal != "" {
+		f[ix.targetKey] = ix.targetVal
+	}
+	return f
+}
+
+func interactionTraceID(ic *discordgo.InteractionCreate) string {
+	if ic != nil && ic.Interaction != nil {
+		if id := strings.TrimSpace(ic.ID); id != "" {
+			return "ix-" + id
+		}
+	}
+	return fmt.Sprintf("ix-%d", time.Now().UTC().UnixNano())
+}
 
 // SlashCommands returns the 8 Discord application commands registered by RealmKeep.
 func SlashCommands() []*discordgo.ApplicationCommand {
@@ -106,6 +144,32 @@ func (b *Bot) HandleInteraction(ic *discordgo.InteractionCreate) {
 		return
 	}
 
+	receivedAt := time.Now()
+	traceID := interactionTraceID(ic)
+	actor := actorFromInteraction(ic)
+
+	defer func() {
+		if r := recover(); r != nil {
+			stack := truncate(string(debug.Stack()), 1500)
+			b.emitTrace(core.TraceEvent{
+				TraceID:    traceID,
+				Event:      "interaction.panic",
+				Level:      core.TraceLevelError,
+				ActorID:    actor.ID,
+				DurationMs: time.Since(receivedAt).Milliseconds(),
+				Status:     "panic",
+				Message:    fmt.Sprintf("Recovered panic in Discord interaction handler: %v", r),
+				Error:      fmt.Sprintf("%v", r),
+				Fields: map[string]string{
+					"panic":      fmt.Sprintf("%v", r),
+					"stack":      stack,
+					"guild_id":   ic.GuildID,
+					"channel_id": ic.ChannelID,
+				},
+			})
+		}
+	}()
+
 	cfg, svc, sess, baseCtx := b.snapshotDeps()
 	if sess == nil {
 		return
@@ -113,140 +177,378 @@ func (b *Bot) HandleInteraction(ic *discordgo.InteractionCreate) {
 
 	switch ic.Type {
 	case discordgo.InteractionApplicationCommand:
-		b.handleSlashCommand(baseCtx, cfg, svc, sess, ic)
+		data, ok := ic.Data.(discordgo.ApplicationCommandInteractionData)
+		if !ok {
+			b.emitTrace(core.TraceEvent{
+				TraceID:    traceID,
+				Event:      "interaction.received",
+				Level:      core.TraceLevelWarn,
+				ActorID:    actor.ID,
+				DurationMs: time.Since(receivedAt).Milliseconds(),
+				Status:     "invalid",
+				Message:    "Ignoring slash command interaction with nil or mismatched data",
+				Error:      fmt.Sprintf("unexpected interaction data type %T", ic.Data),
+				Fields: map[string]string{
+					"type":       "application_command",
+					"user_id":    actor.ID,
+					"guild_id":   ic.GuildID,
+					"channel_id": ic.ChannelID,
+				},
+			})
+			return
+		}
+		ix := &interactionCtx{
+			traceID:    traceID,
+			receivedAt: receivedAt,
+			actorID:    actor.ID,
+			guildID:    ic.GuildID,
+			channelID:  ic.ChannelID,
+			ixType:     "application_command",
+			targetKey:  "command",
+			targetVal:  data.Name,
+		}
+		b.emitTrace(core.TraceEvent{
+			TraceID: ix.traceID,
+			Event:   "interaction.received",
+			Level:   core.TraceLevelInfo,
+			ActorID: ix.actorID,
+			Status:  "received",
+			Message: fmt.Sprintf("Received slash command /%s", data.Name),
+			Fields:  ix.baseFields(),
+		})
+		b.handleSlashCommand(baseCtx, cfg, svc, sess, ic, ix, data)
+
 	case discordgo.InteractionMessageComponent:
-		b.handleComponentInteraction(baseCtx, cfg, svc, sess, ic)
+		data, ok := ic.Data.(discordgo.MessageComponentInteractionData)
+		if !ok {
+			b.emitTrace(core.TraceEvent{
+				TraceID:    traceID,
+				Event:      "interaction.received",
+				Level:      core.TraceLevelWarn,
+				ActorID:    actor.ID,
+				DurationMs: time.Since(receivedAt).Milliseconds(),
+				Status:     "invalid",
+				Message:    "Ignoring component interaction with nil or mismatched data",
+				Error:      fmt.Sprintf("unexpected interaction data type %T", ic.Data),
+				Fields: map[string]string{
+					"type":       "message_component",
+					"user_id":    actor.ID,
+					"guild_id":   ic.GuildID,
+					"channel_id": ic.ChannelID,
+				},
+			})
+			return
+		}
+		ix := &interactionCtx{
+			traceID:    traceID,
+			receivedAt: receivedAt,
+			actorID:    actor.ID,
+			guildID:    ic.GuildID,
+			channelID:  ic.ChannelID,
+			ixType:     "message_component",
+			targetKey:  "custom_id",
+			targetVal:  data.CustomID,
+		}
+		b.emitTrace(core.TraceEvent{
+			TraceID: ix.traceID,
+			Event:   "interaction.received",
+			Level:   core.TraceLevelInfo,
+			ActorID: ix.actorID,
+			Status:  "received",
+			Message: fmt.Sprintf("Received component interaction %s", data.CustomID),
+			Fields:  ix.baseFields(),
+		})
+		b.handleComponentInteraction(baseCtx, cfg, svc, sess, ic, ix, data)
 	}
 }
 
-func (b *Bot) handleSlashCommand(baseCtx context.Context, cfg BotConfig, svc *core.Service, sess Session, ic *discordgo.InteractionCreate) {
-	data := ic.ApplicationCommandData()
+func (b *Bot) emitRBAC(ix *interactionCtx, requiredRole string, allowed bool, reason string) {
+	fields := ix.baseFields()
+	fields["required_role"] = requiredRole
+	if allowed {
+		b.emitTrace(core.TraceEvent{
+			TraceID: ix.traceID,
+			Event:   "interaction.rbac",
+			Level:   core.TraceLevelDebug,
+			ActorID: ix.actorID,
+			Status:  "allow",
+			Message: fmt.Sprintf("RBAC allowed (%s)", requiredRole),
+			Fields:  fields,
+		})
+		return
+	}
+	b.emitTrace(core.TraceEvent{
+		TraceID: ix.traceID,
+		Event:   "interaction.rbac",
+		Level:   core.TraceLevelWarn,
+		ActorID: ix.actorID,
+		Status:  "deny",
+		Message: "RBAC denied: " + reason,
+		Fields:  fields,
+	})
+}
+
+func (b *Bot) emitHandlerStart(ix *interactionCtx, extra map[string]string) {
+	fields := ix.baseFields()
+	for k, v := range extra {
+		fields[k] = v
+	}
+	b.emitTrace(core.TraceEvent{
+		TraceID:    ix.traceID,
+		Event:      "interaction.handler.start",
+		Level:      core.TraceLevelDebug,
+		HostID:     ix.hostID,
+		InstanceID: ix.instanceID,
+		ActorID:    ix.actorID,
+		Status:     "running",
+		Message:    fmt.Sprintf("Executing interaction handler for %s", ix.targetVal),
+		Fields:     fields,
+	})
+}
+
+func (b *Bot) emitHandlerDone(ix *interactionCtx, status string, err error) {
+	level := core.TraceLevelInfo
+	errStr := ""
+	if err != nil {
+		level = core.TraceLevelError
+		errStr = err.Error()
+		if status == "" || status == "ok" {
+			status = "error"
+		}
+	}
+	if status == "" {
+		status = "ok"
+	}
+	b.emitTrace(core.TraceEvent{
+		TraceID:    ix.traceID,
+		Event:      "interaction.handler.done",
+		Level:      level,
+		HostID:     ix.hostID,
+		InstanceID: ix.instanceID,
+		ActorID:    ix.actorID,
+		DurationMs: time.Since(ix.receivedAt).Milliseconds(),
+		Status:     status,
+		Message:    fmt.Sprintf("Completed interaction %s (%s)", ix.targetVal, status),
+		Error:      errStr,
+		Fields:     ix.baseFields(),
+	})
+}
+
+func (b *Bot) handleSlashCommand(
+	baseCtx context.Context,
+	cfg BotConfig,
+	svc *core.Service,
+	sess Session,
+	ic *discordgo.InteractionCreate,
+	ix *interactionCtx,
+	data discordgo.ApplicationCommandInteractionData,
+) {
 	switch data.Name {
 	case "status":
 		if !hasPlayerAccess(cfg, ic.Member) {
-			respondPermissionDenied(sess, ic.Interaction, "@Player or @Admin role is required to view server status.")
+			reason := "@Player or @Admin role is required to view server status."
+			b.emitRBAC(ix, "player", false, reason)
+			_ = b.respondPermissionDenied(ix, sess, ic.Interaction, reason)
+			b.emitHandlerDone(ix, "denied", nil)
 			return
 		}
+		b.emitRBAC(ix, "player", true, "")
 		if svc == nil {
-			respondEphemeralText(sess, ic.Interaction, "RealmKeep service is not initialized.")
+			err := b.respondEphemeralText(ix, sess, ic.Interaction, "RealmKeep service is not initialized.")
+			b.emitHandlerDone(ix, "error", err)
+			return
+		}
+		if err := b.deferPublic(ix, sess, ic.Interaction); err != nil {
+			b.emitHandlerDone(ix, "error", err)
 			return
 		}
 		serverSlug := stringOption(data.Options, "server")
-		embed := b.buildFilteredStatusEmbed(baseCtx, svc, serverSlug)
-		respondEmbed(sess, ic.Interaction, embed, false)
+		b.emitHandlerStart(ix, map[string]string{"server": serverSlug})
+		embed := b.buildFilteredStatusEmbed(baseCtx, svc, serverSlug, ix.traceID)
+		err := b.sendFollowupEmbed(ix, sess, ic.Interaction, embed, false)
+		b.emitHandlerDone(ix, "ok", err)
 
 	case "join":
 		if !hasPlayerAccess(cfg, ic.Member) {
-			respondPermissionDenied(sess, ic.Interaction, "@Player or @Admin role is required to view join info.")
+			reason := "@Player or @Admin role is required to view join info."
+			b.emitRBAC(ix, "player", false, reason)
+			_ = b.respondPermissionDenied(ix, sess, ic.Interaction, reason)
+			b.emitHandlerDone(ix, "denied", nil)
 			return
 		}
-		b.handleJoin(baseCtx, svc, sess, ic, stringOption(data.Options, "server"))
+		b.emitRBAC(ix, "player", true, "")
+		b.handleJoin(baseCtx, svc, sess, ic, ix, stringOption(data.Options, "server"))
 
 	case "start":
 		if !hasPlayerAccess(cfg, ic.Member) {
-			respondPermissionDenied(sess, ic.Interaction, "@Player or @Admin role is required to start servers.")
+			reason := "@Player or @Admin role is required to start servers."
+			b.emitRBAC(ix, "player", false, reason)
+			_ = b.respondPermissionDenied(ix, sess, ic.Interaction, reason)
+			b.emitHandlerDone(ix, "denied", nil)
 			return
 		}
-		b.handleWake(baseCtx, svc, sess, ic, stringOption(data.Options, "server"))
+		b.emitRBAC(ix, "player", true, "")
+		b.handleWake(baseCtx, svc, sess, ic, ix, stringOption(data.Options, "server"))
 
 	case "stop":
 		if !hasPlayerAccess(cfg, ic.Member) {
-			respondPermissionDenied(sess, ic.Interaction, "@Player or @Admin role is required to stop servers.")
+			reason := "@Player or @Admin role is required to stop servers."
+			b.emitRBAC(ix, "player", false, reason)
+			_ = b.respondPermissionDenied(ix, sess, ic.Interaction, reason)
+			b.emitHandlerDone(ix, "denied", nil)
 			return
 		}
 		force := boolOption(data.Options, "force")
 		if force && !hasAdminAccess(cfg, ic.Member) {
-			respondPermissionDenied(sess, ic.Interaction, "@Admin role is required to force-stop a server.")
+			reason := "@Admin role is required to force-stop a server."
+			b.emitRBAC(ix, "admin", false, reason)
+			_ = b.respondPermissionDenied(ix, sess, ic.Interaction, reason)
+			b.emitHandlerDone(ix, "denied", nil)
 			return
 		}
-		b.handleStop(baseCtx, cfg, svc, sess, ic, stringOption(data.Options, "server"), force)
+		reqRole := "player"
+		if force {
+			reqRole = "admin"
+		}
+		b.emitRBAC(ix, reqRole, true, "")
+		b.handleStop(baseCtx, cfg, svc, sess, ic, ix, stringOption(data.Options, "server"), force)
 
 	case "restart":
 		if !hasAdminAccess(cfg, ic.Member) {
-			respondPermissionDenied(sess, ic.Interaction, "@Admin role is required to use `/restart`.")
+			reason := "@Admin role is required to use `/restart`."
+			b.emitRBAC(ix, "admin", false, reason)
+			_ = b.respondPermissionDenied(ix, sess, ic.Interaction, reason)
+			b.emitHandlerDone(ix, "denied", nil)
 			return
 		}
-		b.handleRestart(baseCtx, svc, sess, ic, stringOption(data.Options, "server"))
+		b.emitRBAC(ix, "admin", true, "")
+		b.handleRestart(baseCtx, svc, sess, ic, ix, stringOption(data.Options, "server"))
 
 	case "backup":
 		if !hasAdminAccess(cfg, ic.Member) {
-			respondPermissionDenied(sess, ic.Interaction, "@Admin role is required to use `/backup`.")
+			reason := "@Admin role is required to use `/backup`."
+			b.emitRBAC(ix, "admin", false, reason)
+			_ = b.respondPermissionDenied(ix, sess, ic.Interaction, reason)
+			b.emitHandlerDone(ix, "denied", nil)
 			return
 		}
-		b.handleBackup(baseCtx, svc, sess, ic, stringOption(data.Options, "server"), stringOption(data.Options, "tag"))
+		b.emitRBAC(ix, "admin", true, "")
+		b.handleBackup(baseCtx, svc, sess, ic, ix, stringOption(data.Options, "server"), stringOption(data.Options, "tag"))
 
 	case "update":
 		if !hasAdminAccess(cfg, ic.Member) {
-			respondPermissionDenied(sess, ic.Interaction, "@Admin role is required to use `/update`.")
+			reason := "@Admin role is required to use `/update`."
+			b.emitRBAC(ix, "admin", false, reason)
+			_ = b.respondPermissionDenied(ix, sess, ic.Interaction, reason)
+			b.emitHandlerDone(ix, "denied", nil)
 			return
 		}
-		b.handleUpdate(baseCtx, svc, sess, ic, stringOption(data.Options, "server"))
+		b.emitRBAC(ix, "admin", true, "")
+		b.handleUpdate(baseCtx, svc, sess, ic, ix, stringOption(data.Options, "server"))
 
 	case "rcon":
 		if !hasAdminAccess(cfg, ic.Member) {
-			respondPermissionDenied(sess, ic.Interaction, "@Admin role is required to use `/rcon`.")
+			reason := "@Admin role is required to use `/rcon`."
+			b.emitRBAC(ix, "admin", false, reason)
+			_ = b.respondPermissionDenied(ix, sess, ic.Interaction, reason)
+			b.emitHandlerDone(ix, "denied", nil)
 			return
 		}
-		b.handleRCON(baseCtx, svc, sess, ic, stringOption(data.Options, "server"), stringOption(data.Options, "command"))
+		b.emitRBAC(ix, "admin", true, "")
+		b.handleRCON(baseCtx, svc, sess, ic, ix, stringOption(data.Options, "server"), stringOption(data.Options, "command"))
 
 	default:
-		respondEphemeralText(sess, ic.Interaction, fmt.Sprintf("Unknown command `/%s`.", data.Name))
+		err := b.respondEphemeralText(ix, sess, ic.Interaction, fmt.Sprintf("Unknown command `/%s`.", data.Name))
+		b.emitHandlerDone(ix, "unknown", err)
 	}
 }
 
-func (b *Bot) handleComponentInteraction(baseCtx context.Context, cfg BotConfig, svc *core.Service, sess Session, ic *discordgo.InteractionCreate) {
-	data := ic.MessageComponentData()
+func (b *Bot) handleComponentInteraction(
+	baseCtx context.Context,
+	cfg BotConfig,
+	svc *core.Service,
+	sess Session,
+	ic *discordgo.InteractionCreate,
+	ix *interactionCtx,
+	data discordgo.MessageComponentInteractionData,
+) {
 	switch {
 	case strings.HasPrefix(data.CustomID, customIDWakePrefix):
 		if !hasPlayerAccess(cfg, ic.Member) {
-			respondPermissionDenied(sess, ic.Interaction, "@Player or @Admin role is required to wake a server.")
+			reason := "@Player or @Admin role is required to wake a server."
+			b.emitRBAC(ix, "player", false, reason)
+			_ = b.respondPermissionDenied(ix, sess, ic.Interaction, reason)
+			b.emitHandlerDone(ix, "denied", nil)
 			return
 		}
+		b.emitRBAC(ix, "player", true, "")
 		slug := strings.TrimPrefix(data.CustomID, customIDWakePrefix)
-		b.handleWake(baseCtx, svc, sess, ic, slug)
+		b.handleWake(baseCtx, svc, sess, ic, ix, slug)
 
 	case strings.HasPrefix(data.CustomID, customIDJoinPrefix):
 		if !hasPlayerAccess(cfg, ic.Member) {
-			respondPermissionDenied(sess, ic.Interaction, "@Player or @Admin role is required to view join info.")
+			reason := "@Player or @Admin role is required to view join info."
+			b.emitRBAC(ix, "player", false, reason)
+			_ = b.respondPermissionDenied(ix, sess, ic.Interaction, reason)
+			b.emitHandlerDone(ix, "denied", nil)
 			return
 		}
+		b.emitRBAC(ix, "player", true, "")
 		slug := strings.TrimPrefix(data.CustomID, customIDJoinPrefix)
-		b.handleJoin(baseCtx, svc, sess, ic, slug)
+		b.handleJoin(baseCtx, svc, sess, ic, ix, slug)
 
 	default:
-		respondEphemeralText(sess, ic.Interaction, "Unknown button action.")
+		err := b.respondEphemeralText(ix, sess, ic.Interaction, "Unknown button action.")
+		b.emitHandlerDone(ix, "unknown", err)
 	}
 }
 
-func (b *Bot) handleJoin(baseCtx context.Context, svc *core.Service, sess Session, ic *discordgo.InteractionCreate, serverRef string) {
+func (b *Bot) handleJoin(baseCtx context.Context, svc *core.Service, sess Session, ic *discordgo.InteractionCreate, ix *interactionCtx, serverRef string) {
 	if svc == nil {
-		respondEphemeralText(sess, ic.Interaction, "RealmKeep service is not initialized.")
+		err := b.respondEphemeralText(ix, sess, ic.Interaction, "RealmKeep service is not initialized.")
+		b.emitHandlerDone(ix, "error", err)
 		return
 	}
+	if err := b.deferEphemeral(ix, sess, ic.Interaction); err != nil {
+		b.emitHandlerDone(ix, "error", err)
+		return
+	}
+	b.emitHandlerStart(ix, map[string]string{"server": serverRef})
+
 	inst, err := resolveInstance(baseCtx, svc, serverRef)
 	if err != nil {
-		respondEphemeralText(sess, ic.Interaction, fmt.Sprintf("Could not resolve server: %v", err))
+		_ = b.sendFollowupText(ix, sess, ic.Interaction, fmt.Sprintf("Could not resolve server: %v", err), true)
+		b.emitHandlerDone(ix, "error", err)
 		return
 	}
+	ix.instanceID = inst.ID
+	ix.hostID = inst.HostID
 
 	embed := b.buildJoinCardEmbed(baseCtx, svc, inst)
-	respondEmbed(sess, ic.Interaction, embed, true)
+	followupErr := b.sendFollowupEmbed(ix, sess, ic.Interaction, embed, true)
+	b.emitHandlerDone(ix, "ok", followupErr)
 }
 
-func (b *Bot) handleWake(baseCtx context.Context, svc *core.Service, sess Session, ic *discordgo.InteractionCreate, serverRef string) {
+func (b *Bot) handleWake(baseCtx context.Context, svc *core.Service, sess Session, ic *discordgo.InteractionCreate, ix *interactionCtx, serverRef string) {
 	if svc == nil {
-		respondEphemeralText(sess, ic.Interaction, "RealmKeep service is not initialized.")
+		err := b.respondEphemeralText(ix, sess, ic.Interaction, "RealmKeep service is not initialized.")
+		b.emitHandlerDone(ix, "error", err)
 		return
 	}
+	if err := b.deferEphemeral(ix, sess, ic.Interaction); err != nil {
+		b.emitHandlerDone(ix, "error", err)
+		return
+	}
+	b.emitHandlerStart(ix, map[string]string{"server": serverRef})
+
 	inst, err := resolveInstance(baseCtx, svc, serverRef)
 	if err != nil {
-		respondEphemeralText(sess, ic.Interaction, fmt.Sprintf("Could not resolve server: %v", err))
+		_ = b.sendFollowupText(ix, sess, ic.Interaction, fmt.Sprintf("Could not resolve server: %v", err), true)
+		b.emitHandlerDone(ix, "error", err)
 		return
 	}
-
-	if err := deferEphemeral(sess, ic.Interaction); err != nil {
-		return
-	}
+	ix.instanceID = inst.ID
+	ix.hostID = inst.HostID
 
 	opCtx, cancel := context.WithTimeout(baseCtx, commandOpTimeout)
 	defer cancel()
@@ -255,10 +557,11 @@ func (b *Bot) handleWake(baseCtx context.Context, svc *core.Service, sess Sessio
 	if err != nil {
 		var ramErr *core.RAMInsufficientError
 		if errors.As(err, &ramErr) {
-			sendFollowupText(sess, ic.Interaction, fmt.Sprintf("Cannot wake **%s**: insufficient host RAM (%s).", inst.DisplayName, ramErr.Error()), true)
+			_ = b.sendFollowupText(ix, sess, ic.Interaction, fmt.Sprintf("Cannot wake **%s**: insufficient host RAM (%s).", inst.DisplayName, ramErr.Error()), true)
 		} else {
-			sendFollowupText(sess, ic.Interaction, fmt.Sprintf("Failed to wake **%s**: %v", inst.DisplayName, err), true)
+			_ = b.sendFollowupText(ix, sess, ic.Interaction, fmt.Sprintf("Failed to wake **%s**: %v", inst.DisplayName, err), true)
 		}
+		b.emitHandlerDone(ix, "error", err)
 		_ = b.RefreshStatus(baseCtx)
 		return
 	}
@@ -267,24 +570,34 @@ func (b *Bot) handleWake(baseCtx context.Context, svc *core.Service, sess Sessio
 	if len(res.EvictedSlugs) > 0 {
 		msg += fmt.Sprintf("\nEvicted idle 0-player server(s): `%s` (reclaimed %d MB RAM).", strings.Join(res.EvictedSlugs, "`, `"), res.ReclaimedRAMMB)
 	}
-	sendFollowupText(sess, ic.Interaction, msg, true)
+	followupErr := b.sendFollowupText(ix, sess, ic.Interaction, msg, true)
+	b.emitHandlerDone(ix, "ok", followupErr)
 	_ = b.RefreshStatus(baseCtx)
 }
 
-func (b *Bot) handleStop(baseCtx context.Context, cfg BotConfig, svc *core.Service, sess Session, ic *discordgo.InteractionCreate, serverRef string, force bool) {
+func (b *Bot) handleStop(baseCtx context.Context, cfg BotConfig, svc *core.Service, sess Session, ic *discordgo.InteractionCreate, ix *interactionCtx, serverRef string, force bool) {
 	if svc == nil {
-		respondEphemeralText(sess, ic.Interaction, "RealmKeep service is not initialized.")
+		err := b.respondEphemeralText(ix, sess, ic.Interaction, "RealmKeep service is not initialized.")
+		b.emitHandlerDone(ix, "error", err)
 		return
 	}
+	if err := b.deferEphemeral(ix, sess, ic.Interaction); err != nil {
+		b.emitHandlerDone(ix, "error", err)
+		return
+	}
+	b.emitHandlerStart(ix, map[string]string{
+		"server": serverRef,
+		"force":  strconv.FormatBool(force),
+	})
+
 	inst, err := resolveInstance(baseCtx, svc, serverRef)
 	if err != nil {
-		respondEphemeralText(sess, ic.Interaction, fmt.Sprintf("Could not resolve server: %v", err))
+		_ = b.sendFollowupText(ix, sess, ic.Interaction, fmt.Sprintf("Could not resolve server: %v", err), true)
+		b.emitHandlerDone(ix, "error", err)
 		return
 	}
-
-	if err := deferEphemeral(sess, ic.Interaction); err != nil {
-		return
-	}
+	ix.instanceID = inst.ID
+	ix.hostID = inst.HostID
 
 	opCtx, cancel := context.WithTimeout(baseCtx, commandOpTimeout)
 	defer cancel()
@@ -292,13 +605,14 @@ func (b *Bot) handleStop(baseCtx context.Context, cfg BotConfig, svc *core.Servi
 	if err := svc.StopInstance(opCtx, actorFromInteraction(ic), inst.ID, force); err != nil {
 		if errors.Is(err, core.ErrPlayersOnline) {
 			if hasAdminAccess(cfg, ic.Member) {
-				sendFollowupText(sess, ic.Interaction, fmt.Sprintf("Denied stopping **%s**: %v. Re-run with `force:true` to force-stop.", inst.DisplayName, err), true)
+				_ = b.sendFollowupText(ix, sess, ic.Interaction, fmt.Sprintf("Denied stopping **%s**: %v. Re-run with `force:true` to force-stop.", inst.DisplayName, err), true)
 			} else {
-				sendFollowupText(sess, ic.Interaction, fmt.Sprintf("Permission denied: **%s** cannot be stopped by `@Player` while players are online (%v). An `@Admin` must use `/stop force:true`.", inst.DisplayName, err), true)
+				_ = b.sendFollowupText(ix, sess, ic.Interaction, fmt.Sprintf("Permission denied: **%s** cannot be stopped by `@Player` while players are online (%v). An `@Admin` must use `/stop force:true`.", inst.DisplayName, err), true)
 			}
 		} else {
-			sendFollowupText(sess, ic.Interaction, fmt.Sprintf("Failed to stop **%s**: %v", inst.DisplayName, err), true)
+			_ = b.sendFollowupText(ix, sess, ic.Interaction, fmt.Sprintf("Failed to stop **%s**: %v", inst.DisplayName, err), true)
 		}
+		b.emitHandlerDone(ix, "error", err)
 		_ = b.RefreshStatus(baseCtx)
 		return
 	}
@@ -307,86 +621,113 @@ func (b *Bot) handleStop(baseCtx context.Context, cfg BotConfig, svc *core.Servi
 	if force {
 		suffix = " (forced)"
 	}
-	sendFollowupText(sess, ic.Interaction, fmt.Sprintf("Stopped **%s** (`%s`)%s.", inst.DisplayName, inst.Slug, suffix), true)
+	followupErr := b.sendFollowupText(ix, sess, ic.Interaction, fmt.Sprintf("Stopped **%s** (`%s`)%s.", inst.DisplayName, inst.Slug, suffix), true)
+	b.emitHandlerDone(ix, "ok", followupErr)
 	_ = b.RefreshStatus(baseCtx)
 }
 
-func (b *Bot) handleRestart(baseCtx context.Context, svc *core.Service, sess Session, ic *discordgo.InteractionCreate, serverRef string) {
+func (b *Bot) handleRestart(baseCtx context.Context, svc *core.Service, sess Session, ic *discordgo.InteractionCreate, ix *interactionCtx, serverRef string) {
 	if svc == nil {
-		respondEphemeralText(sess, ic.Interaction, "RealmKeep service is not initialized.")
+		err := b.respondEphemeralText(ix, sess, ic.Interaction, "RealmKeep service is not initialized.")
+		b.emitHandlerDone(ix, "error", err)
 		return
 	}
+	if err := b.deferEphemeral(ix, sess, ic.Interaction); err != nil {
+		b.emitHandlerDone(ix, "error", err)
+		return
+	}
+	b.emitHandlerStart(ix, map[string]string{"server": serverRef})
+
 	inst, err := resolveInstance(baseCtx, svc, serverRef)
 	if err != nil {
-		respondEphemeralText(sess, ic.Interaction, fmt.Sprintf("Could not resolve server: %v", err))
+		_ = b.sendFollowupText(ix, sess, ic.Interaction, fmt.Sprintf("Could not resolve server: %v", err), true)
+		b.emitHandlerDone(ix, "error", err)
 		return
 	}
-
-	if err := deferEphemeral(sess, ic.Interaction); err != nil {
-		return
-	}
+	ix.instanceID = inst.ID
+	ix.hostID = inst.HostID
 
 	opCtx, cancel := context.WithTimeout(baseCtx, commandOpTimeout)
 	defer cancel()
 
 	if err := svc.RestartInstance(opCtx, actorFromInteraction(ic), inst.ID); err != nil {
-		sendFollowupText(sess, ic.Interaction, fmt.Sprintf("Failed to restart **%s**: %v", inst.DisplayName, err), true)
+		_ = b.sendFollowupText(ix, sess, ic.Interaction, fmt.Sprintf("Failed to restart **%s**: %v", inst.DisplayName, err), true)
+		b.emitHandlerDone(ix, "error", err)
 		_ = b.RefreshStatus(baseCtx)
 		return
 	}
 
-	sendFollowupText(sess, ic.Interaction, fmt.Sprintf("Restarted **%s** (`%s`).", inst.DisplayName, inst.Slug), true)
+	followupErr := b.sendFollowupText(ix, sess, ic.Interaction, fmt.Sprintf("Restarted **%s** (`%s`).", inst.DisplayName, inst.Slug), true)
+	b.emitHandlerDone(ix, "ok", followupErr)
 	_ = b.RefreshStatus(baseCtx)
 }
 
-func (b *Bot) handleBackup(baseCtx context.Context, svc *core.Service, sess Session, ic *discordgo.InteractionCreate, serverRef, tag string) {
+func (b *Bot) handleBackup(baseCtx context.Context, svc *core.Service, sess Session, ic *discordgo.InteractionCreate, ix *interactionCtx, serverRef, tag string) {
 	if svc == nil {
-		respondEphemeralText(sess, ic.Interaction, "RealmKeep service is not initialized.")
+		err := b.respondEphemeralText(ix, sess, ic.Interaction, "RealmKeep service is not initialized.")
+		b.emitHandlerDone(ix, "error", err)
 		return
 	}
+	if err := b.deferEphemeral(ix, sess, ic.Interaction); err != nil {
+		b.emitHandlerDone(ix, "error", err)
+		return
+	}
+	b.emitHandlerStart(ix, map[string]string{
+		"server": serverRef,
+		"tag":    strings.TrimSpace(tag),
+	})
+
 	inst, err := resolveInstance(baseCtx, svc, serverRef)
 	if err != nil {
-		respondEphemeralText(sess, ic.Interaction, fmt.Sprintf("Could not resolve server: %v", err))
+		_ = b.sendFollowupText(ix, sess, ic.Interaction, fmt.Sprintf("Could not resolve server: %v", err), true)
+		b.emitHandlerDone(ix, "error", err)
 		return
 	}
-
-	if err := deferEphemeral(sess, ic.Interaction); err != nil {
-		return
-	}
+	ix.instanceID = inst.ID
+	ix.hostID = inst.HostID
 
 	opCtx, cancel := context.WithTimeout(baseCtx, commandOpTimeout)
 	defer cancel()
 
 	bkp, err := svc.BackupInstance(opCtx, actorFromInteraction(ic), inst.ID, core.BackupKindManual, strings.TrimSpace(tag))
 	if err != nil {
-		sendFollowupText(sess, ic.Interaction, fmt.Sprintf("Backup failed for **%s**: %v", inst.DisplayName, err), true)
+		_ = b.sendFollowupText(ix, sess, ic.Interaction, fmt.Sprintf("Backup failed for **%s**: %v", inst.DisplayName, err), true)
+		b.emitHandlerDone(ix, "error", err)
 		return
 	}
 
-	sendFollowupText(sess, ic.Interaction, fmt.Sprintf("Created backup `%s` for **%s** (%d bytes).", bkp.ID, inst.DisplayName, bkp.SizeBytes), true)
+	followupErr := b.sendFollowupText(ix, sess, ic.Interaction, fmt.Sprintf("Created backup `%s` for **%s** (%d bytes).", bkp.ID, inst.DisplayName, bkp.SizeBytes), true)
+	b.emitHandlerDone(ix, "ok", followupErr)
 }
 
-func (b *Bot) handleUpdate(baseCtx context.Context, svc *core.Service, sess Session, ic *discordgo.InteractionCreate, serverRef string) {
+func (b *Bot) handleUpdate(baseCtx context.Context, svc *core.Service, sess Session, ic *discordgo.InteractionCreate, ix *interactionCtx, serverRef string) {
 	if svc == nil {
-		respondEphemeralText(sess, ic.Interaction, "RealmKeep service is not initialized.")
+		err := b.respondEphemeralText(ix, sess, ic.Interaction, "RealmKeep service is not initialized.")
+		b.emitHandlerDone(ix, "error", err)
 		return
 	}
+	if err := b.deferEphemeral(ix, sess, ic.Interaction); err != nil {
+		b.emitHandlerDone(ix, "error", err)
+		return
+	}
+	b.emitHandlerStart(ix, map[string]string{"server": serverRef})
+
 	inst, err := resolveInstance(baseCtx, svc, serverRef)
 	if err != nil {
-		respondEphemeralText(sess, ic.Interaction, fmt.Sprintf("Could not resolve server: %v", err))
+		_ = b.sendFollowupText(ix, sess, ic.Interaction, fmt.Sprintf("Could not resolve server: %v", err), true)
+		b.emitHandlerDone(ix, "error", err)
 		return
 	}
-
-	if err := deferEphemeral(sess, ic.Interaction); err != nil {
-		return
-	}
+	ix.instanceID = inst.ID
+	ix.hostID = inst.HostID
 
 	opCtx, cancel := context.WithTimeout(baseCtx, commandOpTimeout)
 	defer cancel()
 
 	updated, err := svc.UpdateInstance(opCtx, actorFromInteraction(ic), inst.ID)
 	if err != nil {
-		sendFollowupText(sess, ic.Interaction, fmt.Sprintf("Update failed for **%s**: %v", inst.DisplayName, err), true)
+		_ = b.sendFollowupText(ix, sess, ic.Interaction, fmt.Sprintf("Update failed for **%s**: %v", inst.DisplayName, err), true)
+		b.emitHandlerDone(ix, "error", err)
 		_ = b.RefreshStatus(baseCtx)
 		return
 	}
@@ -395,31 +736,42 @@ func (b *Bot) handleUpdate(baseCtx context.Context, svc *core.Service, sess Sess
 	if ver == "" {
 		ver = "latest"
 	}
-	sendFollowupText(sess, ic.Interaction, fmt.Sprintf("Updated **%s** (`%s`) to version `%s`.", updated.DisplayName, updated.Slug, ver), true)
+	followupErr := b.sendFollowupText(ix, sess, ic.Interaction, fmt.Sprintf("Updated **%s** (`%s`) to version `%s`.", updated.DisplayName, updated.Slug, ver), true)
+	b.emitHandlerDone(ix, "ok", followupErr)
 	_ = b.RefreshStatus(baseCtx)
 }
 
-func (b *Bot) handleRCON(baseCtx context.Context, svc *core.Service, sess Session, ic *discordgo.InteractionCreate, serverRef, rawCmd string) {
+func (b *Bot) handleRCON(baseCtx context.Context, svc *core.Service, sess Session, ic *discordgo.InteractionCreate, ix *interactionCtx, serverRef, rawCmd string) {
 	if svc == nil {
-		respondEphemeralText(sess, ic.Interaction, "RealmKeep service is not initialized.")
+		err := b.respondEphemeralText(ix, sess, ic.Interaction, "RealmKeep service is not initialized.")
+		b.emitHandlerDone(ix, "error", err)
 		return
 	}
-	inst, err := resolveInstance(baseCtx, svc, serverRef)
-	if err != nil {
-		respondEphemeralText(sess, ic.Interaction, fmt.Sprintf("Could not resolve server: %v", err))
+	if err := b.deferEphemeral(ix, sess, ic.Interaction); err != nil {
+		b.emitHandlerDone(ix, "error", err)
 		return
 	}
+	b.emitHandlerStart(ix, map[string]string{"server": serverRef})
+
 	cmdParts := strings.Fields(strings.TrimSpace(rawCmd))
 	if len(cmdParts) == 0 {
-		respondEphemeralText(sess, ic.Interaction, "RCON command must not be empty.")
+		err := fmt.Errorf("%w: rcon command must not be empty", core.ErrInvalidInput)
+		_ = b.sendFollowupText(ix, sess, ic.Interaction, "RCON command must not be empty.", true)
+		b.emitHandlerDone(ix, "error", err)
 		return
-	}
-	if inst.GameID == "minecraft" && cmdParts[0] != "rcon-cli" {
-		cmdParts = append([]string{"rcon-cli"}, cmdParts...)
 	}
 
-	if err := deferEphemeral(sess, ic.Interaction); err != nil {
+	inst, err := resolveInstance(baseCtx, svc, serverRef)
+	if err != nil {
+		_ = b.sendFollowupText(ix, sess, ic.Interaction, fmt.Sprintf("Could not resolve server: %v", err), true)
+		b.emitHandlerDone(ix, "error", err)
 		return
+	}
+	ix.instanceID = inst.ID
+	ix.hostID = inst.HostID
+
+	if inst.GameID == "minecraft" && cmdParts[0] != "rcon-cli" {
+		cmdParts = append([]string{"rcon-cli"}, cmdParts...)
 	}
 
 	opCtx, cancel := context.WithTimeout(baseCtx, commandOpTimeout)
@@ -427,7 +779,8 @@ func (b *Bot) handleRCON(baseCtx context.Context, svc *core.Service, sess Sessio
 
 	res, err := svc.ExecRCON(opCtx, actorFromInteraction(ic), inst.ID, cmdParts)
 	if err != nil {
-		sendFollowupText(sess, ic.Interaction, fmt.Sprintf("RCON execution failed for **%s**: %v", inst.DisplayName, err), true)
+		_ = b.sendFollowupText(ix, sess, ic.Interaction, fmt.Sprintf("RCON execution failed for **%s**: %v", inst.DisplayName, err), true)
+		b.emitHandlerDone(ix, "error", err)
 		return
 	}
 
@@ -441,7 +794,8 @@ func (b *Bot) handleRCON(baseCtx context.Context, svc *core.Service, sess Sessio
 	if out == "" {
 		out = fmt.Sprintf("(exit code %d, no output)", res.ExitCode)
 	}
-	sendFollowupText(sess, ic.Interaction, fmt.Sprintf("RCON result for **%s** (exit %d):\n```\n%s\n```", inst.DisplayName, res.ExitCode, truncate(out, 1800)), true)
+	followupErr := b.sendFollowupText(ix, sess, ic.Interaction, fmt.Sprintf("RCON result for **%s** (exit %d):\n```\n%s\n```", inst.DisplayName, res.ExitCode, truncate(out, 1800)), true)
+	b.emitHandlerDone(ix, "ok", followupErr)
 }
 
 func resolveInstance(ctx context.Context, svc *core.Service, serverRef string) (*core.Instance, error) {
@@ -470,28 +824,31 @@ func resolveInstance(ctx context.Context, svc *core.Service, serverRef string) (
 }
 
 func hasAdminAccess(cfg BotConfig, member *discordgo.Member) bool {
-	if member == nil || strings.TrimSpace(cfg.AdminRoleID) == "" {
+	adminRole := strings.TrimSpace(cfg.AdminRoleID)
+	if member == nil || adminRole == "" {
 		return false
 	}
-	return memberHasRole(member, cfg.AdminRoleID)
+	return memberHasRole(member, adminRole)
 }
 
 func hasPlayerAccess(cfg BotConfig, member *discordgo.Member) bool {
 	if hasAdminAccess(cfg, member) {
 		return true
 	}
-	if member == nil || strings.TrimSpace(cfg.PlayerRoleID) == "" {
+	playerRole := strings.TrimSpace(cfg.PlayerRoleID)
+	if member == nil || playerRole == "" {
 		return false
 	}
-	return memberHasRole(member, cfg.PlayerRoleID)
+	return memberHasRole(member, playerRole)
 }
 
 func memberHasRole(member *discordgo.Member, roleID string) bool {
-	if member == nil || roleID == "" {
+	want := strings.TrimSpace(roleID)
+	if member == nil || want == "" {
 		return false
 	}
 	for _, r := range member.Roles {
-		if r == roleID {
+		if strings.TrimSpace(r) == want {
 			return true
 		}
 	}
@@ -543,42 +900,81 @@ func boolOption(opts []*discordgo.ApplicationCommandInteractionDataOption, name 
 	return false
 }
 
-func respondPermissionDenied(sess Session, interaction *discordgo.Interaction, reason string) {
-	_ = sess.InteractionRespond(interaction, &discordgo.InteractionResponse{
-		Type: discordgo.InteractionResponseChannelMessageWithSource,
-		Data: &discordgo.InteractionResponseData{
-			Content: "Permission denied: " + reason,
-			Flags:   discordgo.MessageFlagsEphemeral,
-		},
-	})
-}
+func (b *Bot) interactionRespond(
+	ix *interactionCtx,
+	sess Session,
+	interaction *discordgo.Interaction,
+	kind string,
+	resp *discordgo.InteractionResponse,
+) error {
+	err := sess.InteractionRespond(interaction, resp)
+	ackMs := time.Since(ix.receivedAt).Milliseconds()
 
-func respondEphemeralText(sess Session, interaction *discordgo.Interaction, content string) {
-	_ = sess.InteractionRespond(interaction, &discordgo.InteractionResponse{
-		Type: discordgo.InteractionResponseChannelMessageWithSource,
-		Data: &discordgo.InteractionResponseData{
-			Content: content,
-			Flags:   discordgo.MessageFlagsEphemeral,
-		},
-	})
-}
-
-func respondEmbed(sess Session, interaction *discordgo.Interaction, embed *discordgo.MessageEmbed, ephemeral bool) {
-	var flags discordgo.MessageFlags
-	if ephemeral {
-		flags = discordgo.MessageFlagsEphemeral
+	level := core.TraceLevelDebug
+	status := "ok"
+	errStr := ""
+	msg := fmt.Sprintf("Interaction ACK (%s) in %dms", kind, ackMs)
+	if err != nil {
+		level = core.TraceLevelError
+		status = "error"
+		errStr = err.Error()
+		msg = fmt.Sprintf("Interaction ACK (%s) failed after %dms", kind, ackMs)
+	} else if ackMs > slowAckWarnMs {
+		level = core.TraceLevelWarn
+		msg = fmt.Sprintf("Slow interaction ACK (%s) took %dms (>%dms)", kind, ackMs, slowAckWarnMs)
 	}
-	_ = sess.InteractionRespond(interaction, &discordgo.InteractionResponse{
+
+	fields := ix.baseFields()
+	fields["kind"] = kind
+	fields["ack_ms"] = strconv.FormatInt(ackMs, 10)
+
+	b.emitTrace(core.TraceEvent{
+		TraceID:    ix.traceID,
+		Event:      "interaction.ack",
+		Level:      level,
+		HostID:     ix.hostID,
+		InstanceID: ix.instanceID,
+		ActorID:    ix.actorID,
+		DurationMs: ackMs,
+		Status:     status,
+		Message:    msg,
+		Error:      errStr,
+		Fields:     fields,
+	})
+	return err
+}
+
+func (b *Bot) respondPermissionDenied(ix *interactionCtx, sess Session, interaction *discordgo.Interaction, reason string) error {
+	return b.interactionRespond(ix, sess, interaction, "permission_denied", &discordgo.InteractionResponse{
 		Type: discordgo.InteractionResponseChannelMessageWithSource,
 		Data: &discordgo.InteractionResponseData{
-			Embeds: []*discordgo.MessageEmbed{embed},
-			Flags:  flags,
+			Content: truncate("Permission denied: "+reason, discordMaxMessageRunes),
+			Flags:   discordgo.MessageFlagsEphemeral,
 		},
 	})
 }
 
-func deferEphemeral(sess Session, interaction *discordgo.Interaction) error {
-	return sess.InteractionRespond(interaction, &discordgo.InteractionResponse{
+func (b *Bot) respondEphemeralText(ix *interactionCtx, sess Session, interaction *discordgo.Interaction, content string) error {
+	return b.interactionRespond(ix, sess, interaction, "ephemeral_text", &discordgo.InteractionResponse{
+		Type: discordgo.InteractionResponseChannelMessageWithSource,
+		Data: &discordgo.InteractionResponseData{
+			Content: truncate(content, discordMaxMessageRunes),
+			Flags:   discordgo.MessageFlagsEphemeral,
+		},
+	})
+}
+
+func (b *Bot) deferPublic(ix *interactionCtx, sess Session, interaction *discordgo.Interaction) error {
+	return b.interactionRespond(ix, sess, interaction, "defer_public", &discordgo.InteractionResponse{
+		Type: discordgo.InteractionResponseDeferredChannelMessageWithSource,
+		Data: &discordgo.InteractionResponseData{
+			Flags: 0,
+		},
+	})
+}
+
+func (b *Bot) deferEphemeral(ix *interactionCtx, sess Session, interaction *discordgo.Interaction) error {
+	return b.interactionRespond(ix, sess, interaction, "defer_ephemeral", &discordgo.InteractionResponse{
 		Type: discordgo.InteractionResponseDeferredChannelMessageWithSource,
 		Data: &discordgo.InteractionResponseData{
 			Flags: discordgo.MessageFlagsEphemeral,
@@ -586,13 +982,67 @@ func deferEphemeral(sess Session, interaction *discordgo.Interaction) error {
 	})
 }
 
-func sendFollowupText(sess Session, interaction *discordgo.Interaction, content string, ephemeral bool) {
+func (b *Bot) sendFollowup(
+	ix *interactionCtx,
+	sess Session,
+	interaction *discordgo.Interaction,
+	kind string,
+	ephemeral bool,
+	params *discordgo.WebhookParams,
+) error {
+	start := time.Now()
+	_, err := sess.FollowupMessageCreate(interaction, true, params)
+	durMs := time.Since(start).Milliseconds()
+
+	level := core.TraceLevelDebug
+	status := "ok"
+	errStr := ""
+	msg := fmt.Sprintf("Sent interaction followup (%s)", kind)
+	if err != nil {
+		level = core.TraceLevelError
+		status = "error"
+		errStr = err.Error()
+		msg = fmt.Sprintf("Failed to send interaction followup (%s)", kind)
+	}
+
+	fields := ix.baseFields()
+	fields["kind"] = kind
+	fields["ephemeral"] = strconv.FormatBool(ephemeral)
+
+	b.emitTrace(core.TraceEvent{
+		TraceID:    ix.traceID,
+		Event:      "interaction.followup",
+		Level:      level,
+		HostID:     ix.hostID,
+		InstanceID: ix.instanceID,
+		ActorID:    ix.actorID,
+		DurationMs: durMs,
+		Status:     status,
+		Message:    msg,
+		Error:      errStr,
+		Fields:     fields,
+	})
+	return err
+}
+
+func (b *Bot) sendFollowupText(ix *interactionCtx, sess Session, interaction *discordgo.Interaction, content string, ephemeral bool) error {
 	var flags discordgo.MessageFlags
 	if ephemeral {
 		flags = discordgo.MessageFlagsEphemeral
 	}
-	_, _ = sess.FollowupMessageCreate(interaction, true, &discordgo.WebhookParams{
-		Content: content,
+	return b.sendFollowup(ix, sess, interaction, "text", ephemeral, &discordgo.WebhookParams{
+		Content: truncate(content, discordMaxMessageRunes),
 		Flags:   flags,
+	})
+}
+
+func (b *Bot) sendFollowupEmbed(ix *interactionCtx, sess Session, interaction *discordgo.Interaction, embed *discordgo.MessageEmbed, ephemeral bool) error {
+	var flags discordgo.MessageFlags
+	if ephemeral {
+		flags = discordgo.MessageFlagsEphemeral
+	}
+	return b.sendFollowup(ix, sess, interaction, "embed", ephemeral, &discordgo.WebhookParams{
+		Embeds: []*discordgo.MessageEmbed{embed},
+		Flags:  flags,
 	})
 }

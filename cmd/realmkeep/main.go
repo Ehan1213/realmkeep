@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
@@ -16,6 +17,7 @@ import (
 	"strings"
 	"sync"
 	"syscall"
+	"time"
 
 	"github.com/Ehan1213/realmkeep/internal/ansible"
 	"github.com/Ehan1213/realmkeep/internal/backup"
@@ -30,6 +32,7 @@ import (
 	"github.com/Ehan1213/realmkeep/internal/query"
 	"github.com/Ehan1213/realmkeep/internal/selfupdate"
 	"github.com/Ehan1213/realmkeep/internal/store"
+	"github.com/Ehan1213/realmkeep/internal/trace"
 	"github.com/Ehan1213/realmkeep/internal/updates"
 	"github.com/Ehan1213/realmkeep/internal/web"
 )
@@ -158,6 +161,8 @@ func runServe(args []string, stdout, stderr io.Writer) error {
 		RestartFunc:    buildRestartFunc(restartCmd),
 	}
 
+	traceStore := trace.NewRingStore(1000, logger, cfg.DevMode)
+
 	svc, err := core.NewService(core.Dependencies{
 		Store:          st,
 		Profiler:       profiler,
@@ -172,10 +177,13 @@ func runServe(args []string, stdout, stderr io.Writer) error {
 		Doctor:         doc,
 		LogIngestor:    queryRouter,
 		PlayerOverride: queryRouter,
+		TraceStore:     traceStore,
 	})
 	if err != nil {
 		return fmt.Errorf("init service: %w", err)
 	}
+
+	applyVerboseTracingSetting(ctx, svc, cfg.DevMode)
 
 	if err := ansibleRunner.CleanupKeys(ctx); err != nil {
 		logger.Warn("ephemeral ssh key sweep failed on boot", "err", err)
@@ -200,9 +208,10 @@ func runServe(args []string, stdout, stderr io.Writer) error {
 	}
 
 	discordMgr := &discordManager{
-		ctx:    ctx,
-		svc:    svc,
-		logger: logger,
+		ctx:     ctx,
+		svc:     svc,
+		logger:  logger,
+		devMode: cfg.DevMode,
 	}
 	if err := discordMgr.reload(ctx); err != nil {
 		logger.Warn("initial discord bot startup failed", "err", err)
@@ -220,6 +229,7 @@ func runServe(args []string, stdout, stderr io.Writer) error {
 		Doctor:         doc,
 		Catalog:        cat,
 		BotRestartFunc: discordMgr.reload,
+		BotStatusFunc:  discordMgr.botStatus,
 		SelfUpdateFunc: updater.Apply,
 	}
 	srv := web.NewServerWithDeps(cfg.ListenAddr, version, svc, webDeps)
@@ -240,12 +250,46 @@ func runServe(args []string, stdout, stderr io.Writer) error {
 	return nil
 }
 
+func applyVerboseTracingSetting(ctx context.Context, svc *core.Service, defaultVerbose bool) {
+	if svc == nil {
+		return
+	}
+	if stVal, err := svc.GetSetting(ctx, "logging.verbose"); err == nil && stVal != nil {
+		switch strings.ToLower(strings.TrimSpace(stVal.Value)) {
+		case "true", "1", "yes", "on":
+			svc.SetVerboseTracing(true)
+			return
+		case "false", "0", "no", "off":
+			svc.SetVerboseTracing(false)
+			return
+		}
+	}
+	svc.SetVerboseTracing(defaultVerbose)
+}
+
 type discordManager struct {
-	mu     sync.Mutex
-	ctx    context.Context
-	svc    *core.Service
-	logger *slog.Logger
-	bot    *discord.Bot
+	mu         sync.Mutex
+	ctx        context.Context
+	svc        *core.Service
+	logger     *slog.Logger
+	devMode    bool
+	envFile    string
+	newBotFunc func(discord.BotConfig, *core.Service) *discord.Bot
+	bot        *discord.Bot
+	status     web.BotStatus
+}
+
+func (m *discordManager) botStatus() web.BotStatus {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.status.Source == "" {
+		return web.BotStatus{
+			Connected: false,
+			Source:    "disabled",
+			UpdatedAt: m.status.UpdatedAt,
+		}
+	}
+	return m.status
 }
 
 func (m *discordManager) reload(ctx context.Context) error {
@@ -257,39 +301,188 @@ func (m *discordManager) reload(ctx context.Context) error {
 		m.bot = nil
 	}
 
+	now := time.Now().UTC()
+	var (
+		cfg    discord.BotConfig
+		source string
+	)
+
 	st, err := m.svc.GetSetting(ctx, "discord.config_json")
-	if err != nil {
-		if errors.Is(err, core.ErrNotFound) {
-			return nil
+	if err != nil && !errors.Is(err, core.ErrNotFound) {
+		m.svc.ReplaceNotifier(discord.NewBot(discord.BotConfig{Enabled: false}))
+		m.status = web.BotStatus{
+			Connected: false,
+			Source:    "disabled",
+			LastError: err.Error(),
+			UpdatedAt: now,
 		}
+		m.svc.RecordTrace(core.TraceEvent{
+			Source:  "discord",
+			Event:   "bot.config_load_failed",
+			Level:   core.TraceLevelError,
+			Status:  "error",
+			Message: "failed to read discord.config_json from store",
+			Error:   err.Error(),
+		})
 		return err
 	}
 
-	var cfg discord.BotConfig
-	if strings.TrimSpace(st.Value) == "" {
-		return nil
-	}
-	if err := json.Unmarshal([]byte(st.Value), &cfg); err != nil {
-		return fmt.Errorf("decode discord.config_json: %w", err)
-	}
-	if !cfg.Enabled {
-		m.svc.ReplaceNotifier(discord.NewBot(discord.BotConfig{Enabled: false}))
-		return nil
+	if errors.Is(err, core.ErrNotFound) || st == nil || strings.TrimSpace(st.Value) == "" {
+		if m.devMode || isTruthyEnv(os.Getenv("REALMKEEP_DISCORD_ENV_FALLBACK")) {
+			envCfg, ok := loadDiscordConfigFromEnv(m.envFile)
+			if ok {
+				cfg = envCfg
+				source = "env"
+				if m.logger != nil {
+					m.logger.Info("discord bot configured from .env.local/env (dev mode)",
+						"guild_id", cfg.GuildID,
+						"status_channel_id", cfg.StatusChannelID,
+					)
+				}
+				m.svc.RecordTrace(core.TraceEvent{
+					Source:  "discord",
+					Event:   "bot.config_env_fallback",
+					Level:   core.TraceLevelInfo,
+					Status:  "ok",
+					Message: "discord bot configured from .env.local/env (dev mode)",
+					Fields: map[string]string{
+						"source":            "env",
+						"guild_id":          cfg.GuildID,
+						"status_channel_id": cfg.StatusChannelID,
+					},
+				})
+			}
+		}
+		if source == "" {
+			m.svc.ReplaceNotifier(discord.NewBot(discord.BotConfig{Enabled: false}))
+			m.status = web.BotStatus{
+				Connected: false,
+				Source:    "disabled",
+				UpdatedAt: now,
+			}
+			if m.logger != nil {
+				m.logger.Info("discord bot not configured; configure in /settings or .env.local (dev mode)")
+			}
+			m.svc.RecordTrace(core.TraceEvent{
+				Source:  "discord",
+				Event:   "bot.unconfigured",
+				Level:   core.TraceLevelInfo,
+				Status:  "disabled",
+				Message: "discord bot not configured",
+			})
+			return nil
+		}
+	} else {
+		if err := json.Unmarshal([]byte(st.Value), &cfg); err != nil {
+			m.svc.ReplaceNotifier(discord.NewBot(discord.BotConfig{Enabled: false}))
+			m.status = web.BotStatus{
+				Connected: false,
+				Source:    "settings",
+				LastError: err.Error(),
+				UpdatedAt: now,
+			}
+			m.svc.RecordTrace(core.TraceEvent{
+				Source:  "discord",
+				Event:   "bot.config_decode_failed",
+				Level:   core.TraceLevelError,
+				Status:  "error",
+				Message: "failed to decode discord.config_json",
+				Error:   err.Error(),
+			})
+			return fmt.Errorf("decode discord.config_json: %w", err)
+		}
+		source = "settings"
+		if !cfg.Enabled {
+			m.svc.ReplaceNotifier(discord.NewBot(discord.BotConfig{Enabled: false}))
+			m.status = web.BotStatus{
+				Connected:       false,
+				GuildID:         cfg.GuildID,
+				StatusChannelID: cfg.StatusChannelID,
+				Source:          "disabled",
+				UpdatedAt:       now,
+			}
+			if m.logger != nil {
+				m.logger.Info("discord bot disabled in settings", "guild_id", cfg.GuildID)
+			}
+			m.svc.RecordTrace(core.TraceEvent{
+				Source:  "discord",
+				Event:   "bot.disabled",
+				Level:   core.TraceLevelInfo,
+				Status:  "disabled",
+				Message: "discord bot disabled in settings",
+				Fields: map[string]string{
+					"guild_id": cfg.GuildID,
+				},
+			})
+			return nil
+		}
 	}
 
-	bot := discord.NewBotWithSession(cfg, m.svc, nil)
-	m.svc.ReplaceNotifier(bot)
+	var bot *discord.Bot
+	if m.newBotFunc != nil {
+		bot = m.newBotFunc(cfg, m.svc)
+	} else {
+		bot = discord.NewBotWithSession(cfg, m.svc, nil)
+	}
+
 	runCtx := m.ctx
 	if runCtx == nil {
 		runCtx = ctx
 	}
 	if err := bot.Start(runCtx); err != nil {
+		m.svc.ReplaceNotifier(discord.NewBot(discord.BotConfig{Enabled: false}))
+		m.status = web.BotStatus{
+			Connected:       false,
+			GuildID:         cfg.GuildID,
+			StatusChannelID: cfg.StatusChannelID,
+			Source:          source,
+			LastError:       err.Error(),
+			UpdatedAt:       time.Now().UTC(),
+		}
+		m.svc.RecordTrace(core.TraceEvent{
+			Source:  "discord",
+			Event:   "bot.start_failed",
+			Level:   core.TraceLevelError,
+			Status:  "error",
+			Message: "discord bot startup failed",
+			Error:   err.Error(),
+			Fields: map[string]string{
+				"source":            source,
+				"guild_id":          cfg.GuildID,
+				"status_channel_id": cfg.StatusChannelID,
+			},
+		})
 		return err
 	}
+
+	m.svc.ReplaceNotifier(bot)
 	m.bot = bot
-	if m.logger != nil {
-		m.logger.Info("discord bot started", "guild_id", cfg.GuildID)
+	m.status = web.BotStatus{
+		Connected:       true,
+		GuildID:         cfg.GuildID,
+		StatusChannelID: cfg.StatusChannelID,
+		Source:          source,
+		UpdatedAt:       time.Now().UTC(),
 	}
+	if m.logger != nil {
+		m.logger.Info("discord bot started",
+			"guild_id", cfg.GuildID,
+			"status_channel_id", cfg.StatusChannelID,
+			"source", source,
+		)
+	}
+	m.svc.RecordTrace(core.TraceEvent{
+		Source:  "discord",
+		Event:   "bot.started",
+		Level:   core.TraceLevelInfo,
+		Status:  "ok",
+		Message: "discord bot started",
+		Fields: map[string]string{
+			"source":            source,
+			"guild_id":          cfg.GuildID,
+			"status_channel_id": cfg.StatusChannelID,
+		},
+	})
 	return nil
 }
 
@@ -300,6 +493,79 @@ func (m *discordManager) stop() {
 		_ = m.bot.Stop()
 		m.bot = nil
 	}
+	m.status.Connected = false
+	m.status.UpdatedAt = time.Now().UTC()
+}
+
+func isTruthyEnv(v string) bool {
+	switch strings.ToLower(strings.TrimSpace(v)) {
+	case "1", "true", "yes", "on":
+		return true
+	default:
+		return false
+	}
+}
+
+func loadDiscordConfigFromEnv(envFile string) (discord.BotConfig, bool) {
+	if strings.TrimSpace(envFile) == "" {
+		envFile = ".env.local"
+	}
+	fileVals := parseDotEnvFile(envFile)
+	getVal := func(key string) string {
+		if v := strings.TrimSpace(os.Getenv(key)); v != "" {
+			return v
+		}
+		return strings.TrimSpace(fileVals[key])
+	}
+
+	token := getVal("DISCORD_TOKEN")
+	guildID := getVal("DISCORD_GUILD_ID")
+	if token == "" || guildID == "" {
+		return discord.BotConfig{}, false
+	}
+	return discord.BotConfig{
+		Enabled:             true,
+		Token:               token,
+		GuildID:             guildID,
+		StatusChannelID:     getVal("DISCORD_STATUS_CHANNEL_ID"),
+		AdminAlertChannelID: getVal("DISCORD_ADMIN_ALERT_CHANNEL_ID"),
+		PlayerRoleID:        getVal("DISCORD_PLAYER_ROLE_ID"),
+		AdminRoleID:         getVal("DISCORD_ADMIN_ROLE_ID"),
+	}, true
+}
+
+func parseDotEnvFile(path string) map[string]string {
+	out := make(map[string]string)
+	f, err := os.Open(path)
+	if err != nil {
+		return out
+	}
+	defer f.Close()
+
+	scanner := bufio.NewScanner(f)
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		if strings.HasPrefix(line, "export ") {
+			line = strings.TrimSpace(strings.TrimPrefix(line, "export "))
+		}
+		k, v, ok := strings.Cut(line, "=")
+		if !ok {
+			continue
+		}
+		key := strings.TrimSpace(k)
+		val := strings.TrimSpace(v)
+		if key == "" {
+			continue
+		}
+		if len(val) >= 2 && ((val[0] == '"' && val[len(val)-1] == '"') || (val[0] == '\'' && val[len(val)-1] == '\'')) {
+			val = val[1 : len(val)-1]
+		}
+		out[key] = val
+	}
+	return out
 }
 
 func buildProfiler(fixturePath string) (core.Profiler, error) {

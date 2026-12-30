@@ -28,6 +28,16 @@ const (
 	maxYAMLImportBytes      = 16 << 20  // 16 MiB
 )
 
+// BotStatus reports the live runtime state of the embedded Discord bot.
+type BotStatus struct {
+	Connected       bool      `json:"connected"`
+	GuildID         string    `json:"guild_id,omitempty"`
+	StatusChannelID string    `json:"status_channel_id,omitempty"`
+	Source          string    `json:"source"`
+	LastError       string    `json:"last_error,omitempty"`
+	UpdatedAt       time.Time `json:"updated_at"`
+}
+
 // WebDeps holds optional adapters injected into the embedded Web UI server.
 type WebDeps struct {
 	HostID         string
@@ -36,6 +46,7 @@ type WebDeps struct {
 	Catalog        core.CatalogProvider
 	PortProbeFunc  func(ctx context.Context, host string, port int, proto string) (bool, error)
 	BotRestartFunc func(ctx context.Context) error
+	BotStatusFunc  func() BotStatus
 	SelfUpdateFunc func(ctx context.Context) error
 	EventTickEvery time.Duration
 }
@@ -99,6 +110,7 @@ func mustParseTemplates() map[string]*template.Template {
 		"backups.html",
 		"network.html",
 		"settings.html",
+		"traces.html",
 	}
 	out := make(map[string]*template.Template, len(pages))
 	for _, p := range pages {
@@ -160,6 +172,11 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("POST /settings/export", s.handleSettingsExportPost)
 	s.mux.HandleFunc("POST /settings/import", s.handleSettingsImportPost)
 	s.mux.HandleFunc("POST /settings/self-update", s.handleSettingsSelfUpdatePost)
+
+	s.mux.HandleFunc("GET /traces", s.handleTracesGet)
+	s.mux.HandleFunc("GET /traces/stream", s.handleTracesStreamSSE)
+	s.mux.HandleFunc("POST /traces/verbose", s.handleTracesVerbosePost)
+	s.mux.HandleFunc("POST /traces/clear", s.handleTracesClearPost)
 }
 
 // Handler returns the root http.Handler for testing or embedding.
@@ -312,6 +329,14 @@ func (s *Server) getSettingValue(ctx context.Context, key string) string {
 
 func (s *Server) catalog() core.CatalogProvider {
 	return s.deps.Catalog
+}
+
+func (s *Server) currentBotStatus() *BotStatus {
+	if s.deps.BotStatusFunc == nil {
+		return nil
+	}
+	st := s.deps.BotStatusFunc()
+	return &st
 }
 
 func statDiskUsage(path string) (totalBytes, freeBytes uint64, err error) {

@@ -30,6 +30,8 @@ type settingsPageData struct {
 	RetentionCount      string
 	DiskWarnPercent     string
 	DiskMinFreePercent  string
+	VerboseTracing      bool
+	BotStatus           *BotStatus
 }
 
 func (s *Server) handleSettingsGet(w http.ResponseWriter, r *http.Request) {
@@ -61,6 +63,12 @@ func (s *Server) buildSettingsData(r *http.Request) settingsPageData {
 	if v := strings.TrimSpace(s.getSettingValue(ctx, "disk.min_free_percent")); v != "" {
 		data.DiskMinFreePercent = v
 	}
+	if s.svc != nil && s.svc.TraceStore() != nil {
+		data.VerboseTracing = s.svc.VerboseTracing()
+	} else if v := strings.TrimSpace(s.getSettingValue(ctx, "logging.verbose")); v != "" {
+		data.VerboseTracing = parseFormBool(v)
+	}
+	data.BotStatus = s.currentBotStatus()
 	return data
 }
 
@@ -138,6 +146,35 @@ func (s *Server) handleSettingsPost(w http.ResponseWriter, r *http.Request) {
 		}
 		_ = s.svc.SetSetting(ctx, webActor(), core.Setting{Key: "disk.min_free_percent", Value: v})
 	}
+
+	verbose := parseFormBool(r.FormValue("logging_verbose"))
+	verboseVal := "false"
+	if verbose {
+		verboseVal = "true"
+	}
+	if err := s.svc.SetSetting(ctx, webActor(), core.Setting{
+		Key:   "logging.verbose",
+		Value: verboseVal,
+	}); err != nil {
+		data := s.buildSettingsData(r)
+		data.FlashError = err.Error()
+		s.render(w, http.StatusInternalServerError, "settings.html", data)
+		return
+	}
+	s.svc.SetVerboseTracing(verbose)
+
+	s.svc.RecordTrace(core.TraceEvent{
+		Source:  "web",
+		Event:   "settings.updated",
+		Level:   core.TraceLevelInfo,
+		ActorID: webActor().ID,
+		Status:  "ok",
+		Message: "updated settings via web UI",
+		Fields: map[string]string{
+			"discord_enabled": strconv.FormatBool(cfg.Enabled),
+			"logging_verbose": verboseVal,
+		},
+	})
 
 	if s.deps.BotRestartFunc != nil {
 		if err := s.deps.BotRestartFunc(ctx); err != nil {
@@ -241,8 +278,38 @@ func (s *Server) handleSettingsImportPost(w http.ResponseWriter, r *http.Request
 		return
 	}
 
+	if v := strings.TrimSpace(s.getSettingValue(ctx, "logging.verbose")); v != "" {
+		s.svc.SetVerboseTracing(parseFormBool(v))
+	}
+
+	var botReloadErr error
+	if s.deps.BotRestartFunc != nil {
+		botReloadErr = s.deps.BotRestartFunc(ctx)
+	}
+
+	s.svc.RecordTrace(core.TraceEvent{
+		Source:  "web",
+		Event:   "settings.imported",
+		Level:   core.TraceLevelInfo,
+		HostID:  res.HostID,
+		ActorID: webActor().ID,
+		Status:  "ok",
+		Message: fmt.Sprintf("imported configuration for host %s", res.HostID),
+		Fields: map[string]string{
+			"settings_restored":  strconv.Itoa(res.SettingsRestored),
+			"instances_deployed": strconv.Itoa(len(res.InstancesDeployed)),
+			"instances_skipped":  strconv.Itoa(len(res.InstancesSkipped)),
+		},
+	})
+
 	if wantsJSON(r) {
 		writeJSON(w, http.StatusOK, res)
+		return
+	}
+	if botReloadErr != nil {
+		data := s.buildSettingsData(r)
+		data.FlashError = fmt.Sprintf("Imported host %s, but Discord bot reload failed: %v", res.HostID, botReloadErr)
+		s.render(w, http.StatusUnprocessableEntity, "settings.html", data)
 		return
 	}
 	msg := fmt.Sprintf("Imported host %s (%d settings, %d deployed, %d skipped)",

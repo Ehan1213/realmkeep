@@ -84,10 +84,12 @@ func (d *discordGoSession) ApplicationCommandBulkOverwrite(
 	commands []*discordgo.ApplicationCommand,
 	options ...discordgo.RequestOption,
 ) ([]*discordgo.ApplicationCommand, error) {
-	if strings.TrimSpace(appID) == "" {
+	appID = strings.TrimSpace(appID)
+	guildID = strings.TrimSpace(guildID)
+	if appID == "" {
 		appID = d.ApplicationID()
 	}
-	if strings.TrimSpace(appID) == "" {
+	if appID == "" {
 		if app, err := d.Session.Application("@me"); err == nil && app != nil {
 			appID = app.ID
 		}

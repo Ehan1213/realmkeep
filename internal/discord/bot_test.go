@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -11,6 +12,7 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/Ehan1213/realmkeep/internal/backup"
 	"github.com/Ehan1213/realmkeep/internal/catalog"
@@ -18,6 +20,7 @@ import (
 	"github.com/Ehan1213/realmkeep/internal/diagnose"
 	"github.com/Ehan1213/realmkeep/internal/discord"
 	"github.com/Ehan1213/realmkeep/internal/store"
+	"github.com/Ehan1213/realmkeep/internal/trace"
 	"github.com/bwmarrin/discordgo"
 )
 
@@ -62,6 +65,11 @@ type fakeSession struct {
 	nextMsgID int
 	pinErr    error
 	sendErr   error
+
+	onOpen                func() error
+	onInteractionRespond  func(interaction *discordgo.Interaction, resp *discordgo.InteractionResponse) error
+	onFollowupCreate      func(interaction *discordgo.Interaction, data *discordgo.WebhookParams) error
+	removedHandlerCounter int
 }
 
 var _ discord.Session = (*fakeSession)(nil)
@@ -73,6 +81,14 @@ func newFakeSession() *fakeSession {
 }
 
 func (f *fakeSession) Open() error {
+	f.mu.Lock()
+	hook := f.onOpen
+	f.mu.Unlock()
+	if hook != nil {
+		if err := hook(); err != nil {
+			return err
+		}
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.opened = true
@@ -96,15 +112,25 @@ func (f *fakeSession) ApplicationCommandBulkOverwrite(_ string, guildID string, 
 
 func (f *fakeSession) InteractionRespond(interaction *discordgo.Interaction, resp *discordgo.InteractionResponse, _ ...discordgo.RequestOption) error {
 	f.mu.Lock()
-	defer f.mu.Unlock()
+	hook := f.onInteractionRespond
 	f.responses = append(f.responses, interactionResponseRecord{Interaction: interaction, Resp: resp})
+	f.mu.Unlock()
+	if hook != nil {
+		return hook(interaction, resp)
+	}
 	return nil
 }
 
 func (f *fakeSession) FollowupMessageCreate(interaction *discordgo.Interaction, wait bool, data *discordgo.WebhookParams, _ ...discordgo.RequestOption) (*discordgo.Message, error) {
 	f.mu.Lock()
-	defer f.mu.Unlock()
+	hook := f.onFollowupCreate
 	f.followups = append(f.followups, followupRecord{Interaction: interaction, Wait: wait, Data: data})
+	f.mu.Unlock()
+	if hook != nil {
+		if err := hook(interaction, data); err != nil {
+			return nil, err
+		}
+	}
 	return &discordgo.Message{ID: "followup-1"}, nil
 }
 
@@ -172,7 +198,37 @@ func (f *fakeSession) AddHandler(handler interface{}) func() {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.handlers = append(f.handlers, handler)
-	return func() {}
+	return func() {
+		f.mu.Lock()
+		f.removedHandlerCounter++
+		f.mu.Unlock()
+	}
+}
+
+func (f *fakeSession) dispatchGatewayEvent(ev interface{}) {
+	f.mu.Lock()
+	handlers := append([]interface{}(nil), f.handlers...)
+	f.mu.Unlock()
+	for _, h := range handlers {
+		switch e := ev.(type) {
+		case *discordgo.Ready:
+			if fn, ok := h.(func(*discordgo.Session, *discordgo.Ready)); ok {
+				fn(nil, e)
+			}
+		case *discordgo.Connect:
+			if fn, ok := h.(func(*discordgo.Session, *discordgo.Connect)); ok {
+				fn(nil, e)
+			}
+		case *discordgo.Disconnect:
+			if fn, ok := h.(func(*discordgo.Session, *discordgo.Disconnect)); ok {
+				fn(nil, e)
+			}
+		case *discordgo.Resumed:
+			if fn, ok := h.(func(*discordgo.Session, *discordgo.Resumed)); ok {
+				fn(nil, e)
+			}
+		}
+	}
 }
 
 func (f *fakeSession) dispatchInteraction(ic *discordgo.InteractionCreate) {
@@ -209,6 +265,7 @@ type fakeDocker struct {
 	mu         sync.Mutex
 	containers map[string]*fakeContainer
 	execCmds   [][]string
+	execStdout string
 }
 
 func newFakeDocker() *fakeDocker {
@@ -310,9 +367,13 @@ func (d *fakeDocker) Exec(_ context.Context, _ string, cmd []string) (*core.Exec
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	d.execCmds = append(d.execCmds, append([]string(nil), cmd...))
+	out := "Executed: " + strings.Join(cmd, " ")
+	if d.execStdout != "" {
+		out = d.execStdout
+	}
 	return &core.ExecResult{
 		ExitCode: 0,
-		Stdout:   "Executed: " + strings.Join(cmd, " "),
+		Stdout:   out,
 	}, nil
 }
 
@@ -323,6 +384,7 @@ func (d *fakeDocker) PullImage(_ context.Context, _ string) (string, error) {
 type fakeQuery struct {
 	mu      sync.Mutex
 	players map[string]core.PlayerStatus
+	onQuery func(ctx context.Context, target core.QueryTarget)
 }
 
 func newFakeQuery() *fakeQuery {
@@ -342,7 +404,13 @@ func (q *fakeQuery) setPlayers(instanceID string, online, max int) {
 	}
 }
 
-func (q *fakeQuery) QueryPlayers(_ context.Context, target core.QueryTarget) (*core.PlayerStatus, error) {
+func (q *fakeQuery) QueryPlayers(ctx context.Context, target core.QueryTarget) (*core.PlayerStatus, error) {
+	q.mu.Lock()
+	hook := q.onQuery
+	q.mu.Unlock()
+	if hook != nil {
+		hook(ctx, target)
+	}
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	if ps, ok := q.players[target.InstanceID]; ok {
@@ -358,6 +426,7 @@ type testEnv struct {
 	ctx    context.Context
 	cancel context.CancelFunc
 	store  *store.SQLiteStore
+	traces *trace.RingStore
 	svc    *core.Service
 	docker *fakeDocker
 	query  *fakeQuery
@@ -394,6 +463,7 @@ func newTestEnv(t *testing.T, ramTotalMB int64) *testEnv {
 
 	dk := newFakeDocker()
 	q := newFakeQuery()
+	tr := trace.NewRingStore(500, nil, true)
 
 	svc, err := core.NewService(core.Dependencies{
 		Store:           st,
@@ -402,6 +472,7 @@ func newTestEnv(t *testing.T, ramTotalMB int64) *testEnv {
 		BackupDest:      bkpDest,
 		Catalog:         cat,
 		Translator:      diagnose.NewTranslator(),
+		TraceStore:      tr,
 		StartupTimeout:  5 * time.Second,
 		HealthPollEvery: 5 * time.Millisecond,
 		ChownFunc:       func(string, int, int) error { return nil },
@@ -449,6 +520,7 @@ func newTestEnv(t *testing.T, ramTotalMB int64) *testEnv {
 		ctx:    ctx,
 		cancel: cancel,
 		store:  st,
+		traces: tr,
 		svc:    svc,
 		docker: dk,
 		query:  q,
@@ -760,16 +832,23 @@ func TestWakeButtonWithRAMEvictionAndEphemeralJoinCard(t *testing.T) {
 		t.Fatalf("expected mc-idle stopped after eviction, got %v (err=%v)", gotMC, err)
 	}
 
-	// 2. Click [📋 Join Info] on Dragonwilds -> verify ephemeral Join Card + Dragonwilds note + DDNS.
+	// 2. Click [📋 Join Info] on Dragonwilds -> verify immediate deferred ephemeral ACK + ephemeral Join Card followup.
 	env.sess.dispatchInteraction(buttonInteraction("rk:join:dw-coop", player))
 	joinResp := env.sess.lastResponse()
-	if joinResp.Resp.Type != discordgo.InteractionResponseChannelMessageWithSource {
-		t.Fatalf("expected immediate join response, got %v", joinResp.Resp.Type)
+	if joinResp.Resp.Type != discordgo.InteractionResponseDeferredChannelMessageWithSource {
+		t.Fatalf("expected deferred join response, got %v", joinResp.Resp.Type)
 	}
 	if joinResp.Resp.Data.Flags&discordgo.MessageFlagsEphemeral == 0 {
-		t.Fatal("expected ephemeral Join Info response")
+		t.Fatal("expected ephemeral deferred Join Info ACK")
 	}
-	joinEmbed := joinResp.Resp.Data.Embeds[0]
+	joinFollowup := env.sess.lastFollowup()
+	if joinFollowup.Data.Flags&discordgo.MessageFlagsEphemeral == 0 {
+		t.Fatal("expected ephemeral Join Info followup")
+	}
+	if len(joinFollowup.Data.Embeds) == 0 {
+		t.Fatal("expected Join Card embed in followup")
+	}
+	joinEmbed := joinFollowup.Data.Embeds[0]
 	var joinText strings.Builder
 	joinText.WriteString(joinEmbed.Title + "\n")
 	for _, f := range joinEmbed.Fields {
@@ -782,14 +861,24 @@ func TestWakeButtonWithRAMEvictionAndEphemeralJoinCard(t *testing.T) {
 		}
 	}
 
-	// 3. Slash /join on Minecraft -> verify MODPACK URL is included.
+	// 3. Slash /join on Minecraft -> verify deferred ephemeral ACK + MODPACK URL in followup embed.
 	env.sess.dispatchInteraction(slashInteraction("join", player, strOpt("server", "mc-idle")))
 	mcJoinResp := env.sess.lastResponse()
+	if mcJoinResp.Resp.Type != discordgo.InteractionResponseDeferredChannelMessageWithSource {
+		t.Fatalf("expected deferred /join response, got %v", mcJoinResp.Resp.Type)
+	}
 	if mcJoinResp.Resp.Data.Flags&discordgo.MessageFlagsEphemeral == 0 {
-		t.Fatal("expected ephemeral /join response")
+		t.Fatal("expected ephemeral deferred /join ACK")
+	}
+	mcJoinFollowup := env.sess.lastFollowup()
+	if mcJoinFollowup.Data.Flags&discordgo.MessageFlagsEphemeral == 0 {
+		t.Fatal("expected ephemeral /join followup")
+	}
+	if len(mcJoinFollowup.Data.Embeds) == 0 {
+		t.Fatal("expected Minecraft Join Card embed in followup")
 	}
 	var mcJoinText strings.Builder
-	for _, f := range mcJoinResp.Resp.Data.Embeds[0].Fields {
+	for _, f := range mcJoinFollowup.Data.Embeds[0].Fields {
 		mcJoinText.WriteString(f.Name + ": " + f.Value + "\n")
 	}
 	if !strings.Contains(mcJoinText.String(), "https://modrinth.com/modpack/fabric-plus") {
@@ -1099,6 +1188,496 @@ func TestBotRBACEdgeCases_MissingMemberAndEmptyRoleConfig(t *testing.T) {
 		resp := emptySess.lastResponse()
 		if resp.Resp.Data == nil || !strings.Contains(resp.Resp.Data.Content, "Permission denied") {
 			t.Fatalf("expected Permission denied when role IDs are empty, got %+v", resp.Resp.Data)
+		}
+	}
+}
+
+func TestStatusCommandDefersBeforeSlowQueryAndEmitsTraces(t *testing.T) {
+	env := newTestEnv(t, 16384)
+	actor := core.Actor{Type: core.ActorCLI, ID: "setup"}
+
+	mc, _, err := env.svc.DeployInstance(env.ctx, actor, core.DeployInstanceRequest{
+		HostID:           "local",
+		Slug:             "mc-slow",
+		GameID:           "minecraft",
+		DisplayName:      "Slow Query SMP",
+		RAMReservationMB: 4096,
+		StartAfterDeploy: true,
+	})
+	if err != nil {
+		t.Fatalf("deploy mc-slow: %v", err)
+	}
+	env.query.setPlayers(mc.ID, 5, 20)
+
+	if err := env.bot.Start(env.ctx); err != nil {
+		t.Fatalf("bot start: %v", err)
+	}
+	defer func() { _ = env.bot.Stop() }()
+
+	// Clear startup traces so we inspect /status traces cleanly.
+	env.traces.Clear()
+
+	var mu sync.Mutex
+	var ackTime time.Time
+	var queryFinishTime time.Time
+	ackSeen := make(chan struct{})
+
+	env.sess.mu.Lock()
+	env.sess.onInteractionRespond = func(_ *discordgo.Interaction, resp *discordgo.InteractionResponse) error {
+		if resp != nil && resp.Type == discordgo.InteractionResponseDeferredChannelMessageWithSource {
+			mu.Lock()
+			ackTime = time.Now()
+			mu.Unlock()
+			select {
+			case <-ackSeen:
+			default:
+				close(ackSeen)
+			}
+		}
+		return nil
+	}
+	env.sess.mu.Unlock()
+
+	env.query.mu.Lock()
+	env.query.onQuery = func(ctx context.Context, _ core.QueryTarget) {
+		select {
+		case <-ackSeen:
+		case <-time.After(1 * time.Second):
+			t.Errorf("expected deferred ACK before player query started")
+		}
+		select {
+		case <-time.After(120 * time.Millisecond):
+		case <-ctx.Done():
+		}
+		mu.Lock()
+		queryFinishTime = time.Now()
+		mu.Unlock()
+	}
+	env.query.mu.Unlock()
+
+	player := makeMember("player-slow", "role-player")
+	ic := slashInteraction("status", player)
+	ic.GuildID = "guild-1"
+	ic.ChannelID = "chan-cmd"
+	env.sess.dispatchInteraction(ic)
+
+	mu.Lock()
+	aTime, qTime := ackTime, queryFinishTime
+	mu.Unlock()
+	if aTime.IsZero() || qTime.IsZero() {
+		t.Fatalf("expected both ackTime (%v) and queryFinishTime (%v) to be recorded", aTime, qTime)
+	}
+	if !aTime.Before(qTime) {
+		t.Fatalf("expected deferred ACK (%v) before slow query finished (%v)", aTime, qTime)
+	}
+
+	resp := env.sess.lastResponse()
+	if resp.Resp.Type != discordgo.InteractionResponseDeferredChannelMessageWithSource {
+		t.Fatalf("expected deferred response for /status, got %v", resp.Resp.Type)
+	}
+	if resp.Resp.Data != nil && resp.Resp.Data.Flags != 0 {
+		t.Fatalf("expected public (Flags=0) deferred ACK for /status, got %v", resp.Resp.Data.Flags)
+	}
+
+	followup := env.sess.lastFollowup()
+	if followup.Data.Flags != 0 {
+		t.Fatalf("expected public (Flags=0) followup for /status, got %v", followup.Data.Flags)
+	}
+	if len(followup.Data.Embeds) != 1 {
+		t.Fatalf("expected 1 embed in /status followup, got %d", len(followup.Data.Embeds))
+	}
+	if len(followup.Data.Embeds[0].Fields) != 1 || !strings.Contains(followup.Data.Embeds[0].Fields[0].Value, "5/20") {
+		t.Fatalf("expected 5/20 players in /status embed, got %+v", followup.Data.Embeds[0].Fields)
+	}
+
+	// Verify structured trace events recorded via automatic svc.TraceStore() wiring.
+	events := env.traces.List(core.TraceFilter{TraceID: "ix-int-status"})
+	seen := make(map[string]core.TraceEvent, len(events))
+	for _, ev := range events {
+		if ev.Source != "discord" {
+			t.Fatalf("expected source=discord, got %q on event %q", ev.Source, ev.Event)
+		}
+		seen[ev.Event] = ev
+	}
+	for _, want := range []string{
+		"interaction.received",
+		"interaction.rbac",
+		"interaction.ack",
+		"interaction.handler.start",
+		"status.query",
+		"interaction.followup",
+		"interaction.handler.done",
+	} {
+		if _, ok := seen[want]; !ok {
+			t.Fatalf("expected trace event %q in RingStore, got events: %+v", want, events)
+		}
+	}
+	if seen["interaction.ack"].Status != "ok" {
+		t.Fatalf("expected interaction.ack status=ok, got %+v", seen["interaction.ack"])
+	}
+	if seen["interaction.handler.done"].DurationMs < 100 {
+		t.Fatalf("expected interaction.handler.done duration_ms >= 100, got %d", seen["interaction.handler.done"].DurationMs)
+	}
+}
+
+func TestInteractionPanicAndInvalidDataRecovery(t *testing.T) {
+	env := newTestEnv(t, 8192)
+	if err := env.bot.Start(env.ctx); err != nil {
+		t.Fatalf("bot start: %v", err)
+	}
+	defer func() { _ = env.bot.Stop() }()
+
+	env.traces.Clear()
+
+	player := makeMember("player-1", "role-player")
+
+	// 1. Nil ic.Data and mismatched data types must not panic.
+	invalidInteractions := []*discordgo.InteractionCreate{
+		{
+			Interaction: &discordgo.Interaction{
+				ID:     "nil-cmd-data",
+				Type:   discordgo.InteractionApplicationCommand,
+				Member: player,
+				Data:   nil,
+			},
+		},
+		{
+			Interaction: &discordgo.Interaction{
+				ID:     "mismatch-cmd-data",
+				Type:   discordgo.InteractionApplicationCommand,
+				Member: player,
+				Data:   discordgo.MessageComponentInteractionData{CustomID: "rk:join:x"},
+			},
+		},
+		{
+			Interaction: &discordgo.Interaction{
+				ID:     "nil-comp-data",
+				Type:   discordgo.InteractionMessageComponent,
+				Member: player,
+				Data:   nil,
+			},
+		},
+	}
+	for _, ic := range invalidInteractions {
+		env.sess.dispatchInteraction(ic)
+	}
+	warnEvents := env.traces.List(core.TraceFilter{MinLevel: core.TraceLevelWarn})
+	if len(warnEvents) < 3 {
+		t.Fatalf("expected warn traces for invalid interaction data, got %d: %+v", len(warnEvents), warnEvents)
+	}
+
+	// 2. Runtime panic inside handler is recovered cleanly and emits interaction.panic at Error level.
+	env.traces.Clear()
+	env.sess.mu.Lock()
+	env.sess.onInteractionRespond = func(_ *discordgo.Interaction, _ *discordgo.InteractionResponse) error {
+		panic("boom-simulated-handler-panic")
+	}
+	env.sess.mu.Unlock()
+
+	env.sess.dispatchInteraction(slashInteraction("status", player))
+
+	panicEvents := env.traces.List(core.TraceFilter{Event: "interaction.panic"})
+	if len(panicEvents) != 1 {
+		t.Fatalf("expected 1 interaction.panic trace event, got %d: %+v", len(panicEvents), panicEvents)
+	}
+	if panicEvents[0].Level != core.TraceLevelError {
+		t.Fatalf("expected TraceLevelError for interaction.panic, got %q", panicEvents[0].Level)
+	}
+	if !strings.Contains(panicEvents[0].Error, "boom-simulated-handler-panic") {
+		t.Fatalf("expected panic value in error field, got %q", panicEvents[0].Error)
+	}
+	if panicEvents[0].Fields["stack"] == "" {
+		t.Fatal("expected stack trace field in interaction.panic event")
+	}
+}
+
+func TestPayloadLimitsAndUTF8SafeTruncation(t *testing.T) {
+	env := newTestEnv(t, 65536)
+	actor := core.Actor{Type: core.ActorCLI, ID: "setup"}
+
+	// Deploy 1 running instance for RCON > 2000 runes UTF-8 truncation test.
+	mc, _, err := env.svc.DeployInstance(env.ctx, actor, core.DeployInstanceRequest{
+		HostID:           "local",
+		Slug:             "mc-utf8",
+		GameID:           "minecraft",
+		DisplayName:      strings.Repeat("🔥龍", 200), // also tests embed title/field truncation
+		RAMReservationMB: 2048,
+		StartAfterDeploy: true,
+	})
+	if err != nil {
+		t.Fatalf("deploy mc-utf8: %v", err)
+	}
+
+	// Create 26 additional instances directly in store (total 27 > Discord's 25-field embed limit),
+	// including one with empty DisplayName and one with a very long multi-byte slug (>100 bytes).
+	for i := 0; i < 26; i++ {
+		slug := fmt.Sprintf("srv-%02d", i)
+		displayName := fmt.Sprintf("Server %02d", i)
+		if i == 0 {
+			displayName = "" // empty DisplayName must still yield non-empty Name
+		}
+		if i == 1 {
+			slug = "long-" + strings.Repeat("🔥", 40) // > 100 bytes
+		}
+		if err := env.store.CreateInstance(env.ctx, &core.Instance{
+			ID:               fmt.Sprintf("inst-cap-%02d", i),
+			HostID:           "local",
+			Slug:             slug,
+			GameID:           "minecraft",
+			DisplayName:      displayName,
+			Image:            "itzg/minecraft-server:latest",
+			Status:           core.StatusStopped,
+			DesiredState:     "stopped",
+			RAMReservationMB: 1024,
+			RAMLimitMB:       1024,
+			DataDir:          "/tmp/cap",
+		}); err != nil {
+			t.Fatalf("create cap instance %d: %v", i, err)
+		}
+	}
+
+	if err := env.bot.Start(env.ctx); err != nil {
+		t.Fatalf("bot start: %v", err)
+	}
+	defer func() { _ = env.bot.Stop() }()
+
+	// 1. Check status embed payload limits (<= 25 fields, valid UTF-8, non-empty names/values, CustomID <= 100 bytes).
+	env.sess.mu.Lock()
+	statusMsg := env.sess.sentMsgs[0]
+	env.sess.mu.Unlock()
+
+	emb := statusMsg.Data.Embeds[0]
+	if len(emb.Fields) != 25 {
+		t.Fatalf("expected status embed fields capped at 25, got %d", len(emb.Fields))
+	}
+	if utf8.RuneCountInString(emb.Description) > 4096 || !utf8.ValidString(emb.Description) {
+		t.Fatalf("invalid or oversized embed description: runes=%d valid=%v", utf8.RuneCountInString(emb.Description), utf8.ValidString(emb.Description))
+	}
+	for i, f := range emb.Fields {
+		if strings.TrimSpace(f.Name) == "" || strings.TrimSpace(f.Value) == "" {
+			t.Fatalf("embed field %d has empty Name or Value: %+v", i, f)
+		}
+		if utf8.RuneCountInString(f.Name) > 256 || !utf8.ValidString(f.Name) {
+			t.Fatalf("embed field %d invalid Name: runes=%d valid=%v", i, utf8.RuneCountInString(f.Name), utf8.ValidString(f.Name))
+		}
+		if utf8.RuneCountInString(f.Value) > 1024 || !utf8.ValidString(f.Value) {
+			t.Fatalf("embed field %d invalid Value: runes=%d valid=%v", i, utf8.RuneCountInString(f.Value), utf8.ValidString(f.Value))
+		}
+	}
+	for _, comp := range statusMsg.Data.Components {
+		row := comp.(discordgo.ActionsRow)
+		for _, inner := range row.Components {
+			btn := inner.(discordgo.Button)
+			if len(btn.CustomID) > 100 || !utf8.ValidString(btn.CustomID) {
+				t.Fatalf("button CustomID exceeded 100 bytes or invalid UTF-8: len=%d valid=%v id=%q", len(btn.CustomID), utf8.ValidString(btn.CustomID), btn.CustomID)
+			}
+			if utf8.RuneCountInString(btn.Label) > 80 || !utf8.ValidString(btn.Label) {
+				t.Fatalf("button Label exceeded 80 runes or invalid UTF-8: runes=%d valid=%v", utf8.RuneCountInString(btn.Label), utf8.ValidString(btn.Label))
+			}
+		}
+	}
+
+	// 2. Check >2000-rune UTF-8 followup content is truncated cleanly without corrupting UTF-8.
+	env.docker.mu.Lock()
+	env.docker.execStdout = strings.Repeat("🔥日本語テスト", 500) // > 3500 runes
+	env.docker.mu.Unlock()
+
+	admin := makeMember("admin-utf8", "role-admin")
+	env.sess.dispatchInteraction(slashInteraction("rcon", admin, strOpt("server", mc.Slug), strOpt("command", "list")))
+
+	followup := env.sess.lastFollowup()
+	content := followup.Data.Content
+	if utf8.RuneCountInString(content) > 2000 {
+		t.Fatalf("expected followup content <= 2000 runes, got %d", utf8.RuneCountInString(content))
+	}
+	if !utf8.ValidString(content) {
+		t.Fatal("followup content contains invalid UTF-8 after truncation")
+	}
+	if !strings.Contains(content, "...") {
+		t.Fatalf("expected ellipsis in truncated followup content")
+	}
+}
+
+func TestUntrimmedRoleIDsAndConfigNormalization(t *testing.T) {
+	env := newTestEnv(t, 8192)
+	actor := core.Actor{Type: core.ActorCLI, ID: "setup"}
+
+	if _, _, err := env.svc.DeployInstance(env.ctx, actor, core.DeployInstanceRequest{
+		HostID:           "local",
+		Slug:             "mc-trim",
+		GameID:           "minecraft",
+		DisplayName:      "Trim SMP",
+		RAMReservationMB: 2048,
+		StartAfterDeploy: false,
+	}); err != nil {
+		t.Fatalf("deploy mc-trim: %v", err)
+	}
+
+	untrimmedCfg := discord.BotConfig{
+		Enabled:             true,
+		Token:               "  Bot test-token  ",
+		GuildID:             "  guild-trim \t",
+		StatusChannelID:     " chan-status-trim\n",
+		AdminAlertChannelID: "\tchan-alerts-trim ",
+		PlayerRoleID:        "  role-player-trim ",
+		AdminRoleID:         " role-admin-trim  ",
+	}
+	sess := newFakeSession()
+	bot := discord.NewBotWithSession(untrimmedCfg, env.svc, sess)
+	if err := bot.Start(env.ctx); err != nil {
+		t.Fatalf("bot start with untrimmed config: %v", err)
+	}
+	defer func() { _ = bot.Stop() }()
+
+	sess.mu.Lock()
+	gotGuild := sess.registeredGuildID
+	gotStatusChan := sess.sentMsgs[0].ChannelID
+	sess.mu.Unlock()
+
+	if gotGuild != "guild-trim" {
+		t.Fatalf("expected trimmed guild_id 'guild-trim', got %q", gotGuild)
+	}
+	if gotStatusChan != "chan-status-trim" {
+		t.Fatalf("expected trimmed status_channel_id 'chan-status-trim', got %q", gotStatusChan)
+	}
+
+	// Player with clean role ID matches untrimmed PlayerRoleID config.
+	player := makeMember("p-trim", "role-player-trim")
+	sess.dispatchInteraction(slashInteraction("status", player))
+	if sess.lastResponse().Resp.Type != discordgo.InteractionResponseDeferredChannelMessageWithSource {
+		t.Fatalf("expected /status allowed for player with untrimmed role config, got %+v", sess.lastResponse().Resp)
+	}
+
+	// Admin with clean role ID matches untrimmed AdminRoleID config.
+	admin := makeMember("a-trim", "role-admin-trim")
+	sess.dispatchInteraction(slashInteraction("backup", admin, strOpt("server", "mc-trim")))
+	if sess.lastResponse().Resp.Type != discordgo.InteractionResponseDeferredChannelMessageWithSource {
+		t.Fatalf("expected /backup allowed for admin with untrimmed role config, got %+v", sess.lastResponse().Resp)
+	}
+
+	// Notifier Send uses trimmed AdminAlertChannelID and trimmed AdminRoleID ping.
+	if err := bot.Send(env.ctx, core.NotificationEvent{
+		Type:     "disk_warning",
+		Severity: core.SeverityWarning,
+		Title:    "Disk warning",
+		Message:  "Low space",
+	}); err != nil {
+		t.Fatalf("bot.Send failed: %v", err)
+	}
+	sess.mu.Lock()
+	alertMsg := sess.sentMsgs[len(sess.sentMsgs)-1]
+	sess.mu.Unlock()
+	if alertMsg.ChannelID != "chan-alerts-trim" {
+		t.Fatalf("expected trimmed alert channel 'chan-alerts-trim', got %q", alertMsg.ChannelID)
+	}
+	if alertMsg.Data.Content != "<@&role-admin-trim>" {
+		t.Fatalf("expected trimmed admin role ping '<@&role-admin-trim>', got %q", alertMsg.Data.Content)
+	}
+}
+
+func TestGatewayLifecycleTracesAndNonBlockingStart(t *testing.T) {
+	env := newTestEnv(t, 8192)
+	sink := trace.NewRingStore(200, nil, true)
+	env.bot.SetTraceSink(sink)
+
+	openEntered := make(chan struct{})
+	releaseOpen := make(chan struct{})
+	env.sess.mu.Lock()
+	env.sess.onOpen = func() error {
+		close(openEntered)
+		<-releaseOpen
+		return nil
+	}
+	env.sess.mu.Unlock()
+
+	startErrCh := make(chan error, 1)
+	go func() {
+		startErrCh <- env.bot.Start(env.ctx)
+	}()
+
+	<-openEntered
+
+	// While sess.Open() is blocked, HandleInteraction must NOT block waiting on Bot.mu!
+	ixDone := make(chan struct{})
+	go func() {
+		env.bot.HandleInteraction(slashInteraction("status", makeMember("outsider", "other")))
+		close(ixDone)
+	}()
+
+	select {
+	case <-ixDone:
+	case <-time.After(1 * time.Second):
+		close(releaseOpen)
+		t.Fatal("HandleInteraction blocked while Bot.Start was in sess.Open() (mutex held across network call)")
+	}
+
+	close(releaseOpen)
+	if err := <-startErrCh; err != nil {
+		t.Fatalf("bot start: %v", err)
+	}
+	if !env.bot.Started() || !env.bot.Connected() {
+		t.Fatalf("expected bot Started=true Connected=true, got started=%v connected=%v", env.bot.Started(), env.bot.Connected())
+	}
+
+	// Dispatch gateway lifecycle events.
+	env.sess.dispatchGatewayEvent(&discordgo.Ready{
+		SessionID: "sess-123",
+		User:      &discordgo.User{ID: "bot-1", Username: "RealmKeepBot"},
+		Guilds:    []*discordgo.Guild{{ID: "guild-1"}},
+	})
+	env.sess.dispatchGatewayEvent(&discordgo.Connect{})
+	env.sess.dispatchGatewayEvent(&discordgo.Disconnect{})
+	if env.bot.Connected() {
+		t.Fatal("expected Connected() == false after Disconnect event")
+	}
+	env.sess.dispatchGatewayEvent(&discordgo.Resumed{})
+	if !env.bot.Connected() {
+		t.Fatal("expected Connected() == true after Resumed event")
+	}
+
+	if err := env.bot.Send(env.ctx, core.NotificationEvent{
+		Type:     "update_available",
+		Severity: core.SeverityInfo,
+		Title:    "Update ready",
+		Message:  "New version available",
+	}); err != nil {
+		t.Fatalf("bot send: %v", err)
+	}
+
+	if err := env.bot.Stop(); err != nil {
+		t.Fatalf("bot stop: %v", err)
+	}
+	if env.bot.Started() || env.bot.Connected() {
+		t.Fatalf("expected Started=false Connected=false after Stop")
+	}
+
+	env.sess.mu.Lock()
+	removedCount := env.sess.removedHandlerCounter
+	env.sess.mu.Unlock()
+	if removedCount < 5 {
+		t.Fatalf("expected all 5 gateway/interaction handler removeFuncs called in Stop(), got %d", removedCount)
+	}
+
+	events := sink.List(core.TraceFilter{Limit: 200})
+	seen := make(map[string]bool, len(events))
+	for _, ev := range events {
+		seen[ev.Event] = true
+	}
+	for _, want := range []string{
+		"gateway.starting",
+		"gateway.opened",
+		"commands.registered",
+		"status.refresh.start",
+		"status.refresh.done",
+		"gateway.ready",
+		"gateway.connect",
+		"gateway.disconnect",
+		"gateway.resumed",
+		"notifier.send",
+		"gateway.closed",
+	} {
+		if !seen[want] {
+			t.Fatalf("expected lifecycle trace event %q, got events: %+v", want, events)
 		}
 	}
 }

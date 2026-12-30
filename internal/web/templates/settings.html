@@ -3,6 +3,30 @@
 <div class="grid">
   <div class="card">
     <h2>Discord Bot &amp; Retention Settings</h2>
+    {{if .BotStatus}}
+    <div class="alert {{if .BotStatus.Connected}}ok{{else if .BotStatus.LastError}}bad{{end}}" style="display:flex;justify-content:space-between;align-items:center;gap:0.75rem;flex-wrap:wrap;">
+      <div>
+        <strong>Discord Bot:</strong>
+        {{if .BotStatus.Connected}}
+          <span class="badge ok">Connected</span>
+        {{else if .BotStatus.LastError}}
+          <span class="badge bad">Error</span>
+        {{else}}
+          <span class="badge">Disconnected</span>
+        {{end}}
+        <span class="muted">source: <code class="mono">{{.BotStatus.Source}}</code></span>
+        {{if .BotStatus.GuildID}}<span class="muted"> · guild: <code class="mono">{{.BotStatus.GuildID}}</code></span>{{end}}
+        {{if .BotStatus.StatusChannelID}}<span class="muted"> · status ch: <code class="mono">{{.BotStatus.StatusChannelID}}</code></span>{{end}}
+        {{if .BotStatus.LastError}}<div class="help" style="color:#fca5a5;">{{.BotStatus.LastError}}</div>{{end}}
+      </div>
+      <a class="btn sm" href="/traces?source=discord">Discord Traces</a>
+    </div>
+    {{else}}
+    <div class="stat-row">
+      <span class="muted">Inspect bot events and errors</span>
+      <a href="/traces?source=discord">View Discord Traces</a>
+    </div>
+    {{end}}
     <form method="post" action="/settings">
       <div class="field">
         <label><input type="checkbox" name="discord_enabled" value="true" {{if .Discord.Enabled}}checked{{end}}> Enable Embedded Discord Bot</label>
@@ -42,6 +66,10 @@
       <div class="field">
         <label for="disk_min_free_percent">Minimum Free Disk Headroom (%)</label>
         <input id="disk_min_free_percent" name="disk_min_free_percent" type="number" value="{{.DiskMinFreePercent}}">
+      </div>
+      <div class="field">
+        <label><input type="checkbox" name="logging_verbose" value="true" {{if .VerboseTracing}}checked{{end}}> Verbose Tracing (<code>logging.verbose</code>)</label>
+        <span class="help">Capture debug-level trace events in the live <a href="/traces">Traces</a> stream and daemon logs.</span>
       </div>
       <button class="btn primary" type="submit">Save Settings</button>
     </form>

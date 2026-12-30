@@ -6,7 +6,9 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -16,8 +18,11 @@ import (
 	"testing"
 
 	"github.com/Ehan1213/realmkeep/internal/core"
+	"github.com/Ehan1213/realmkeep/internal/discord"
 	"github.com/Ehan1213/realmkeep/internal/docker"
 	"github.com/Ehan1213/realmkeep/internal/store"
+	"github.com/Ehan1213/realmkeep/internal/trace"
+	"github.com/bwmarrin/discordgo"
 )
 
 func TestCLIVersionAndHelp(t *testing.T) {
@@ -564,5 +569,141 @@ func TestCLIErrorHandling(t *testing.T) {
 		if err := runWithIO(args, &out, &errBuf); err == nil {
 			t.Fatalf("expected error for args %v", args)
 		}
+	}
+}
+
+type stubDiscordSession struct {
+	openErr error
+	closed  bool
+}
+
+func (s *stubDiscordSession) Open() error  { return s.openErr }
+func (s *stubDiscordSession) Close() error { s.closed = true; return nil }
+func (s *stubDiscordSession) ApplicationCommandBulkOverwrite(_ string, _ string, cmds []*discordgo.ApplicationCommand, _ ...discordgo.RequestOption) ([]*discordgo.ApplicationCommand, error) {
+	return cmds, nil
+}
+func (s *stubDiscordSession) InteractionRespond(_ *discordgo.Interaction, _ *discordgo.InteractionResponse, _ ...discordgo.RequestOption) error {
+	return nil
+}
+func (s *stubDiscordSession) FollowupMessageCreate(_ *discordgo.Interaction, _ bool, _ *discordgo.WebhookParams, _ ...discordgo.RequestOption) (*discordgo.Message, error) {
+	return &discordgo.Message{ID: "msg-1"}, nil
+}
+func (s *stubDiscordSession) ChannelMessageSendComplex(_ string, _ *discordgo.MessageSend, _ ...discordgo.RequestOption) (*discordgo.Message, error) {
+	return &discordgo.Message{ID: "msg-status"}, nil
+}
+func (s *stubDiscordSession) ChannelMessageEditComplex(_ *discordgo.MessageEdit, _ ...discordgo.RequestOption) (*discordgo.Message, error) {
+	return &discordgo.Message{ID: "msg-status"}, nil
+}
+func (s *stubDiscordSession) ChannelMessagePin(_, _ string, _ ...discordgo.RequestOption) error {
+	return nil
+}
+func (s *stubDiscordSession) ChannelMessages(_ string, _ int, _, _, _ string, _ ...discordgo.RequestOption) ([]*discordgo.Message, error) {
+	return nil, nil
+}
+func (s *stubDiscordSession) AddHandler(_ interface{}) func() { return func() {} }
+func (s *stubDiscordSession) ApplicationID() string           { return "app-test" }
+func (s *stubDiscordSession) BotUserID() string               { return "bot-test" }
+
+func TestVerboseTracingBootSettingAndDiscordManagerFallback(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(ctx, ":memory:")
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+
+	var logBuf bytes.Buffer
+	logger := slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelInfo}))
+	ts := trace.NewRingStore(100, logger, false)
+
+	svc, err := core.NewService(core.Dependencies{
+		Store:      st,
+		TraceStore: ts,
+	})
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+
+	// Default falls back to devMode when logging.verbose is not stored.
+	applyVerboseTracingSetting(ctx, svc, true)
+	if !svc.VerboseTracing() {
+		t.Fatal("expected verbose tracing=true from devMode default")
+	}
+	applyVerboseTracingSetting(ctx, svc, false)
+	if svc.VerboseTracing() {
+		t.Fatal("expected verbose tracing=false from devMode default")
+	}
+
+	// Stored logging.verbose overrides devMode default.
+	_ = svc.SetSetting(ctx, core.Actor{Type: core.ActorSystem, ID: "test"}, core.Setting{
+		Key:   "logging.verbose",
+		Value: "true",
+	})
+	applyVerboseTracingSetting(ctx, svc, false)
+	if !svc.VerboseTracing() {
+		t.Fatal("expected stored logging.verbose=true to override devMode=false")
+	}
+
+	// Test discordManager dev-mode .env.local fallback.
+	tmpDir := t.TempDir()
+	envPath := filepath.Join(tmpDir, ".env.local")
+	secretToken := "super-secret-discord-bot-token-999"
+	envContent := fmt.Sprintf("# dev discord config\nDISCORD_TOKEN=%q\nDISCORD_GUILD_ID=guild-dev-42\nDISCORD_STATUS_CHANNEL_ID=chan-status-9\n", secretToken)
+	if err := os.WriteFile(envPath, []byte(envContent), 0o600); err != nil {
+		t.Fatalf("write .env.local: %v", err)
+	}
+
+	// 1. Failing bot.Start keeps disabled notifier, sets Connected=false + LastError, and records trace.
+	failMgr := &discordManager{
+		ctx:     ctx,
+		svc:     svc,
+		logger:  logger,
+		devMode: true,
+		envFile: envPath,
+		newBotFunc: func(cfg discord.BotConfig, s *core.Service) *discord.Bot {
+			return discord.NewBotWithSession(cfg, s, &stubDiscordSession{openErr: errors.New("gateway boom")})
+		},
+	}
+	if err := failMgr.reload(ctx); err == nil {
+		t.Fatal("expected reload error when bot.Start fails")
+	}
+	stFail := failMgr.botStatus()
+	if stFail.Connected || stFail.Source != "env" || !strings.Contains(stFail.LastError, "gateway boom") {
+		t.Fatalf("unexpected failed bot status: %+v", stFail)
+	}
+	// Disabled notifier should silently accept Notify without returning session error.
+	if err := svc.Notify(ctx, core.NotificationEvent{Type: "test", Title: "t"}); err != nil {
+		t.Fatalf("expected disabled notifier after failed Start, got Notify err=%v", err)
+	}
+	traces := svc.ListTraces(core.TraceFilter{Source: "discord", Event: "bot.start_failed"})
+	if len(traces) == 0 {
+		t.Fatal("expected bot.start_failed trace event recorded")
+	}
+
+	// 2. Successful .env.local dev-mode start sets Connected=true and NEVER logs the token.
+	okMgr := &discordManager{
+		ctx:     ctx,
+		svc:     svc,
+		logger:  logger,
+		devMode: true,
+		envFile: envPath,
+		newBotFunc: func(cfg discord.BotConfig, s *core.Service) *discord.Bot {
+			return discord.NewBotWithSession(cfg, s, &stubDiscordSession{})
+		},
+	}
+	if err := okMgr.reload(ctx); err != nil {
+		t.Fatalf("expected dev .env.local reload to succeed, got %v", err)
+	}
+	defer okMgr.stop()
+
+	stOK := okMgr.botStatus()
+	if !stOK.Connected || stOK.Source != "env" || stOK.GuildID != "guild-dev-42" || stOK.StatusChannelID != "chan-status-9" || stOK.LastError != "" {
+		t.Fatalf("unexpected connected bot status: %+v", stOK)
+	}
+	if strings.Contains(logBuf.String(), secretToken) {
+		t.Fatal("discord token leaked into daemon logs!")
+	}
+	if !strings.Contains(logBuf.String(), "discord bot configured from .env.local/env (dev mode)") {
+		t.Fatalf("expected dev mode env fallback log message, got:\n%s", logBuf.String())
 	}
 }

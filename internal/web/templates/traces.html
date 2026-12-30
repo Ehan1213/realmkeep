@@ -1,0 +1,122 @@
+{{define "title"}}Traces — realmkeep{{end}}
+{{define "content"}}
+<div class="card">
+  <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:0.75rem;margin-bottom:0.75rem;">
+    <div>
+      <h2 style="margin-bottom:0.25rem;">Live Operational Traces</h2>
+      <div style="display:flex;align-items:center;gap:0.5rem;flex-wrap:wrap;">
+        <span id="trace-stream-status" class="badge info">Connecting…</span>
+        <span class="muted">Verbose: <strong class="mono">{{if .Verbose}}ON{{else}}OFF{{end}}</strong></span>
+        {{if .BotStatus}}
+        <span class="muted">· Discord:</span>
+        {{if .BotStatus.Connected}}
+          <span class="badge ok">Connected ({{.BotStatus.Source}})</span>
+        {{else if .BotStatus.LastError}}
+          <span class="badge bad">Error ({{.BotStatus.Source}})</span>
+        {{else}}
+          <span class="badge">Disabled</span>
+        {{end}}
+        {{end}}
+      </div>
+    </div>
+    <div class="btn-row" style="margin-top:0;">
+      <form class="inline" method="post" action="/traces/verbose">
+        <input type="hidden" name="enabled" value="{{if .Verbose}}false{{else}}true{{end}}">
+        <input type="hidden" name="redirect" value="/traces{{if .StreamQuery}}?{{.StreamQuery}}{{end}}">
+        <button class="btn sm {{if .Verbose}}primary{{end}}" type="submit">{{if .Verbose}}Disable Verbose{{else}}Enable Verbose{{end}}</button>
+      </form>
+      <form class="inline" method="post" action="/traces/clear">
+        <button class="btn sm danger" type="submit">Clear Buffer</button>
+      </form>
+    </div>
+  </div>
+
+  {{if not .HasStore}}
+  <div class="alert warn">In-memory trace ring store is not attached to this service instance.</div>
+  {{end}}
+
+  <form method="get" action="/traces" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:0.65rem;align-items:end;margin-bottom:1rem;">
+    <div>
+      <label for="trace_source">Source</label>
+      <select id="trace_source" name="source">
+        <option value="" {{if eq .FilterSource ""}}selected{{end}}>All sources</option>
+        <option value="discord" {{if eq .FilterSource "discord"}}selected{{end}}>discord</option>
+        <option value="web" {{if eq .FilterSource "web"}}selected{{end}}>web</option>
+        <option value="lifecycle" {{if eq .FilterSource "lifecycle"}}selected{{end}}>lifecycle</option>
+      </select>
+    </div>
+    <div>
+      <label for="trace_level">Min Level</label>
+      <select id="trace_level" name="level">
+        <option value="" {{if eq .FilterLevel ""}}selected{{end}}>All levels</option>
+        <option value="debug" {{if eq .FilterLevel "debug"}}selected{{end}}>debug</option>
+        <option value="info" {{if eq .FilterLevel "info"}}selected{{end}}>info</option>
+        <option value="warn" {{if eq .FilterLevel "warn"}}selected{{end}}>warn</option>
+        <option value="error" {{if eq .FilterLevel "error"}}selected{{end}}>error</option>
+      </select>
+    </div>
+    <div>
+      <label for="trace_id">Trace ID</label>
+      <input id="trace_id" name="trace_id" type="text" value="{{.FilterTrace}}" placeholder="Exact trace_id">
+    </div>
+    <div>
+      <label for="trace_event">Event Search</label>
+      <input id="trace_event" name="event" type="text" value="{{.FilterEvent}}" placeholder="e.g. command, bot.">
+    </div>
+    <div style="display:flex;gap:0.5rem;">
+      <button class="btn primary" type="submit">Apply</button>
+      <a class="btn" href="/traces">Reset</a>
+    </div>
+  </form>
+
+  <div data-sse-traces="/traces/stream{{if .StreamQuery}}?{{.StreamQuery}}{{end}}" data-last-trace-id="{{.LastTraceID}}" style="max-height:65vh;overflow:auto;border:1px solid var(--border);border-radius:8px;background:#090d11;">
+    <table>
+      <thead>
+        <tr>
+          <th style="width:95px;">Time (UTC)</th>
+          <th style="width:72px;">Level</th>
+          <th style="width:88px;">Source</th>
+          <th style="width:175px;">Event</th>
+          <th style="width:120px;">Trace ID</th>
+          <th>Message &amp; Details</th>
+        </tr>
+      </thead>
+      <tbody data-trace-rows>
+        {{if .Events}}
+        {{range .Events}}
+        <tr data-trace-seq="{{.ID}}">
+          <td class="mono muted">{{.Timestamp.UTC.Format "15:04:05.000"}}</td>
+          <td>
+            {{if eq (printf "%s" .Level) "error"}}<span class="badge bad">error</span>
+            {{else if eq (printf "%s" .Level) "warn"}}<span class="badge warn">warn</span>
+            {{else if eq (printf "%s" .Level) "debug"}}<span class="badge">debug</span>
+            {{else}}<span class="badge info">{{.Level}}</span>{{end}}
+          </td>
+          <td class="mono">{{.Source}}</td>
+          <td class="mono">{{.Event}}</td>
+          <td class="mono muted">{{if .TraceID}}{{.TraceID}}{{else}}—{{end}}</td>
+          <td>
+            <div>{{.Message}}</div>
+            {{if .Error}}<div class="mono" style="color:#fca5a5;font-size:0.8rem;">error: {{.Error}}</div>{{end}}
+            {{if or .InstanceID .ActorID .Status (gt .DurationMs 0) .Fields}}
+            <div class="mono muted" style="font-size:0.78rem;margin-top:0.2rem;">
+              {{if .InstanceID}}instance={{.InstanceID}} {{end}}
+              {{if .ActorID}}actor={{.ActorID}} {{end}}
+              {{if .Status}}status={{.Status}} {{end}}
+              {{if gt .DurationMs 0}}duration={{.DurationMs}}ms {{end}}
+              {{range $k, $v := .Fields}}{{$k}}={{$v}} {{end}}
+            </div>
+            {{end}}
+          </td>
+        </tr>
+        {{end}}
+        {{else}}
+        <tr data-trace-empty>
+          <td colspan="6" class="muted" style="text-align:center;padding:1.25rem;">No trace events recorded yet. Live events will stream here automatically.</td>
+        </tr>
+        {{end}}
+      </tbody>
+    </table>
+  </div>
+</div>
+{{end}}

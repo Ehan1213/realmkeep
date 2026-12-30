@@ -27,6 +27,7 @@ import (
 	"github.com/Ehan1213/realmkeep/internal/core"
 	"github.com/Ehan1213/realmkeep/internal/profile"
 	"github.com/Ehan1213/realmkeep/internal/store"
+	"github.com/Ehan1213/realmkeep/internal/trace"
 	"github.com/Ehan1213/realmkeep/internal/web"
 	"golang.org/x/crypto/bcrypt"
 )
@@ -269,16 +270,18 @@ func (q *fakeQueryAndOverride) ClearManualCount(instanceID string) {
 }
 
 type testHarness struct {
-	t       *testing.T
-	tmpDir  string
-	store   *store.SQLiteStore
-	svc     *core.Service
-	srv     *web.Server
-	docker  *fakeDockerRunner
-	ansible *fakeAnsibleRunner
-	doctor  *fakeDoctorRunner
-	query   *fakeQueryAndOverride
+	t          *testing.T
+	tmpDir     string
+	store      *store.SQLiteStore
+	traceStore *trace.RingStore
+	svc        *core.Service
+	srv        *web.Server
+	docker     *fakeDockerRunner
+	ansible    *fakeAnsibleRunner
+	doctor     *fakeDoctorRunner
+	query      *fakeQueryAndOverride
 
+	botStatus       web.BotStatus
 	botRestartCalls int
 	selfUpdateCalls int
 	probeCalls      int
@@ -329,6 +332,8 @@ func newTestHarness(t *testing.T) *testHarness {
 		ChownFunc: func(_ string, _, _ int) error { return nil },
 	}
 
+	traceStore := trace.NewRingStore(200, nil, false)
+
 	svc, err := core.NewService(core.Dependencies{
 		Store:          st,
 		Profiler:       prof,
@@ -339,6 +344,7 @@ func newTestHarness(t *testing.T) *testHarness {
 		PlayerOverride: qry,
 		Catalog:        cat,
 		BackupDest:     bkpDest,
+		TraceStore:     traceStore,
 		ChownFunc:      func(_ string, _, _ int) error { return nil },
 		DiskFreeFunc: func(_ string) (uint64, uint64, error) {
 			return 100 << 30, 80 << 30, nil
@@ -351,14 +357,22 @@ func newTestHarness(t *testing.T) *testHarness {
 	}
 
 	h := &testHarness{
-		t:       t,
-		tmpDir:  tmpDir,
-		store:   st,
-		svc:     svc,
-		docker:  dk,
-		ansible: ans,
-		doctor:  doc,
-		query:   qry,
+		t:          t,
+		tmpDir:     tmpDir,
+		store:      st,
+		traceStore: traceStore,
+		svc:        svc,
+		docker:     dk,
+		ansible:    ans,
+		doctor:     doc,
+		query:      qry,
+		botStatus: web.BotStatus{
+			Connected:       true,
+			GuildID:         "guild-live-1",
+			StatusChannelID: "chan-live-1",
+			Source:          "settings",
+			UpdatedAt:       time.Now().UTC(),
+		},
 	}
 
 	srv := web.NewServerWithDeps("127.0.0.1:0", "v1.0.0-test", svc, web.WebDeps{
@@ -374,6 +388,9 @@ func newTestHarness(t *testing.T) *testHarness {
 		BotRestartFunc: func(_ context.Context) error {
 			h.botRestartCalls++
 			return nil
+		},
+		BotStatusFunc: func() web.BotStatus {
+			return h.botStatus
 		},
 		SelfUpdateFunc: func(_ context.Context) error {
 			h.selfUpdateCalls++
@@ -1134,6 +1151,9 @@ func TestSettingsDiscordExportImportAndSelfUpdate(t *testing.T) {
 	if recImp.Code != http.StatusSeeOther {
 		t.Fatalf("expected 303 on settings import, got %d (%s)", recImp.Code, recImp.Body.String())
 	}
+	if h2.botRestartCalls != 1 {
+		t.Fatalf("expected POST /settings/import to trigger BotRestartFunc once, got %d", h2.botRestartCalls)
+	}
 	importedInst, err := h2.store.GetInstanceBySlug(context.Background(), "local", "exp-mc")
 	if err != nil || !strings.Contains(importedInst.ConfigJSON, "super-secret-rcon") {
 		t.Fatalf("expected imported instance with decrypted secret, inst=%+v err=%v", importedInst, err)
@@ -1310,6 +1330,222 @@ func TestProvisionExtraVarsSetupAndNetwork(t *testing.T) {
 		t.Fatalf("expected 2 ansible runs after /network/provision, got %d", h.ansible.runCount())
 	}
 	assertExtraVars(t, h.ansible.lastRequest(), false, "")
+}
+
+func TestTracesHTMLJSONSSEVerboseAndClear(t *testing.T) {
+	h := newTestHarness(t)
+	cookie := h.seedCompletedSetup("pw123456")
+
+	// Unauthenticated access to /traces is gated.
+	recUnauth := httptest.NewRecorder()
+	reqUnauth := httptest.NewRequest(http.MethodGet, "/traces", nil)
+	reqUnauth.Header.Set("Accept", "application/json")
+	h.srv.Handler().ServeHTTP(recUnauth, reqUnauth)
+	if recUnauth.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for unauthenticated JSON /traces, got %d", recUnauth.Code)
+	}
+
+	// Verify /settings displays BotStatus badge and /traces?source=discord link.
+	reqSettingsGet := httptest.NewRequest(http.MethodGet, "/settings", nil)
+	reqSettingsGet.AddCookie(cookie)
+	recSettingsGet := httptest.NewRecorder()
+	h.srv.Handler().ServeHTTP(recSettingsGet, reqSettingsGet)
+	if recSettingsGet.Code != http.StatusOK {
+		t.Fatalf("expected 200 on GET /settings, got %d", recSettingsGet.Code)
+	}
+	settingsBody := recSettingsGet.Body.String()
+	for _, want := range []string{"guild-live-1", "/traces?source=discord", "logging_verbose", "Connected"} {
+		if !strings.Contains(settingsBody, want) {
+			t.Fatalf("GET /settings missing %q", want)
+		}
+	}
+
+	// Toggle logging.verbose ON via POST /settings and verify svc.VerboseTracing() + SQLite.
+	if h.svc.VerboseTracing() {
+		t.Fatal("expected verbose tracing initially false")
+	}
+	settingsForm := url.Values{
+		"discord_enabled":        {"false"},
+		"logging_verbose":        {"true"},
+		"backup_retention_count": {"10"},
+		"disk_warn_percent":      {"85"},
+		"disk_min_free_percent":  {"10"},
+	}
+	reqSettingsPost := httptest.NewRequest(http.MethodPost, "/settings", strings.NewReader(settingsForm.Encode()))
+	reqSettingsPost.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	reqSettingsPost.AddCookie(cookie)
+	recSettingsPost := httptest.NewRecorder()
+	h.srv.Handler().ServeHTTP(recSettingsPost, reqSettingsPost)
+	if recSettingsPost.Code != http.StatusSeeOther {
+		t.Fatalf("expected 303 on POST /settings, got %d (%s)", recSettingsPost.Code, recSettingsPost.Body.String())
+	}
+	if !h.svc.VerboseTracing() {
+		t.Fatal("expected svc.VerboseTracing() == true after POST /settings logging_verbose=true")
+	}
+	stVerbose, err := h.svc.GetSetting(context.Background(), "logging.verbose")
+	if err != nil || stVerbose.Value != "true" {
+		t.Fatalf("expected logging.verbose=true in SQLite, got %+v err=%v", stVerbose, err)
+	}
+
+	// Seed trace events across sources and levels.
+	h.svc.RecordTrace(core.TraceEvent{
+		Source:  "discord",
+		Event:   "interaction.received",
+		Level:   core.TraceLevelDebug,
+		TraceID: "tr-disc-1",
+		Message: "received /status slash command",
+	})
+	h.svc.RecordTrace(core.TraceEvent{
+		Source:  "discord",
+		Event:   "bot.ready",
+		Level:   core.TraceLevelInfo,
+		TraceID: "tr-disc-2",
+		Message: "gateway connected",
+	})
+	h.svc.RecordTrace(core.TraceEvent{
+		Source:  "lifecycle",
+		Event:   "instance.start",
+		Level:   core.TraceLevelWarn,
+		TraceID: "tr-life-1",
+		Message: "slow startup",
+	})
+
+	// GET /traces HTML view.
+	reqHTML := httptest.NewRequest(http.MethodGet, "/traces", nil)
+	reqHTML.AddCookie(cookie)
+	recHTML := httptest.NewRecorder()
+	h.srv.Handler().ServeHTTP(recHTML, reqHTML)
+	if recHTML.Code != http.StatusOK {
+		t.Fatalf("expected 200 on GET /traces HTML, got %d", recHTML.Code)
+	}
+	htmlBody := recHTML.Body.String()
+	for _, want := range []string{"Live Operational Traces", "interaction.received", "gateway connected", "data-sse-traces"} {
+		if !strings.Contains(htmlBody, want) {
+			t.Fatalf("GET /traces HTML missing %q", want)
+		}
+	}
+
+	// GET /traces JSON with ?source=discord&level=debug filtering.
+	reqJSON := httptest.NewRequest(http.MethodGet, "/traces?source=discord&level=debug", nil)
+	reqJSON.Header.Set("Accept", "application/json")
+	reqJSON.AddCookie(cookie)
+	recJSON := httptest.NewRecorder()
+	h.srv.Handler().ServeHTTP(recJSON, reqJSON)
+	if recJSON.Code != http.StatusOK {
+		t.Fatalf("expected 200 on GET /traces JSON, got %d", recJSON.Code)
+	}
+	var tracesResp struct {
+		Verbose   bool              `json:"verbose"`
+		BotStatus *web.BotStatus    `json:"bot_status"`
+		Events    []core.TraceEvent `json:"events"`
+	}
+	if err := json.Unmarshal(recJSON.Body.Bytes(), &tracesResp); err != nil {
+		t.Fatalf("unmarshal /traces JSON: %v", err)
+	}
+	if !tracesResp.Verbose {
+		t.Fatal("expected verbose=true in /traces JSON")
+	}
+	if tracesResp.BotStatus == nil || !tracesResp.BotStatus.Connected || tracesResp.BotStatus.GuildID != "guild-live-1" {
+		t.Fatalf("unexpected bot_status in /traces JSON: %+v", tracesResp.BotStatus)
+	}
+	if len(tracesResp.Events) != 2 {
+		t.Fatalf("expected 2 discord events (debug+info), got %d: %+v", len(tracesResp.Events), tracesResp.Events)
+	}
+	for _, ev := range tracesResp.Events {
+		if ev.Source != "discord" {
+			t.Fatalf("expected only discord events, got %+v", ev)
+		}
+	}
+
+	// GET /traces/stream SSE delivery of newly recorded TraceEvents.
+	ts := httptest.NewServer(h.srv.Handler())
+	defer ts.Close()
+
+	sseCtx, sseCancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer sseCancel()
+	sseReq, _ := http.NewRequestWithContext(sseCtx, http.MethodGet, ts.URL+"/traces/stream?source=discord&backlog=0", nil)
+	sseReq.AddCookie(cookie)
+	sseResp, err := ts.Client().Do(sseReq)
+	if err != nil {
+		t.Fatalf("GET /traces/stream: %v", err)
+	}
+	defer sseResp.Body.Close()
+
+	if ct := sseResp.Header.Get("Content-Type"); !strings.Contains(ct, "text/event-stream") {
+		t.Fatalf("expected text/event-stream, got %q", ct)
+	}
+
+	gotLive := make(chan core.TraceEvent, 1)
+	go func() {
+		scanner := bufio.NewScanner(sseResp.Body)
+		for scanner.Scan() {
+			line := scanner.Text()
+			if strings.HasPrefix(line, "data: ") {
+				var ev core.TraceEvent
+				if json.Unmarshal([]byte(strings.TrimPrefix(line, "data: ")), &ev) == nil {
+					gotLive <- ev
+					return
+				}
+			}
+		}
+	}()
+
+	// Emit a non-matching event first, then a matching discord live event.
+	h.svc.RecordTrace(core.TraceEvent{
+		Source:  "web",
+		Event:   "ignored.event",
+		Level:   core.TraceLevelInfo,
+		Message: "should be filtered out",
+	})
+	h.svc.RecordTrace(core.TraceEvent{
+		Source:  "discord",
+		Event:   "command.start",
+		Level:   core.TraceLevelInfo,
+		TraceID: "tr-live-sse",
+		Message: "starting server from discord",
+	})
+
+	select {
+	case ev := <-gotLive:
+		if ev.Source != "discord" || ev.Event != "command.start" || ev.TraceID != "tr-live-sse" {
+			t.Fatalf("unexpected SSE trace event: %+v", ev)
+		}
+	case <-sseCtx.Done():
+		t.Fatal("timed out waiting for live SSE trace event")
+	}
+	sseCancel()
+
+	// POST /traces/verbose disables verbose tracing and persists logging.verbose=false.
+	vbForm := url.Values{"enabled": {"false"}}
+	reqVB := httptest.NewRequest(http.MethodPost, "/traces/verbose", strings.NewReader(vbForm.Encode()))
+	reqVB.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	reqVB.Header.Set("Accept", "application/json")
+	reqVB.AddCookie(cookie)
+	recVB := httptest.NewRecorder()
+	h.srv.Handler().ServeHTTP(recVB, reqVB)
+	if recVB.Code != http.StatusOK {
+		t.Fatalf("expected 200 on POST /traces/verbose JSON, got %d (%s)", recVB.Code, recVB.Body.String())
+	}
+	if h.svc.VerboseTracing() {
+		t.Fatal("expected svc.VerboseTracing() == false after POST /traces/verbose enabled=false")
+	}
+	stVerboseAfter, err := h.svc.GetSetting(context.Background(), "logging.verbose")
+	if err != nil || stVerboseAfter.Value != "false" {
+		t.Fatalf("expected logging.verbose=false in SQLite, got %+v err=%v", stVerboseAfter, err)
+	}
+
+	// POST /traces/clear empties the ring buffer.
+	reqClr := httptest.NewRequest(http.MethodPost, "/traces/clear", nil)
+	reqClr.Header.Set("Accept", "application/json")
+	reqClr.AddCookie(cookie)
+	recClr := httptest.NewRecorder()
+	h.srv.Handler().ServeHTTP(recClr, reqClr)
+	if recClr.Code != http.StatusOK {
+		t.Fatalf("expected 200 on POST /traces/clear JSON, got %d", recClr.Code)
+	}
+	if remaining := h.svc.ListTraces(core.TraceFilter{}); len(remaining) != 0 {
+		t.Fatalf("expected empty trace buffer after clear, got %d events", len(remaining))
+	}
 }
 
 func buildZipBytes(t *testing.T, files map[string]string) []byte {

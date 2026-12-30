@@ -985,11 +985,15 @@ func TestFullTier2E2ELifecycle(t *testing.T) {
 			},
 		},
 	})
-	joinCard := mockDiscordSess.lastResponse()
-	if joinCard == nil || joinCard.Data.Flags&discordgo.MessageFlagsEphemeral == 0 || len(joinCard.Data.Embeds) == 0 {
-		t.Fatalf("expected ephemeral Join Card embed, got %+v", joinCard)
+	joinAck := mockDiscordSess.lastResponse()
+	if joinAck == nil || joinAck.Type != discordgo.InteractionResponseDeferredChannelMessageWithSource || joinAck.Data == nil || joinAck.Data.Flags&discordgo.MessageFlagsEphemeral == 0 {
+		t.Fatalf("expected immediate ephemeral deferred ACK for Join Card, got %+v", joinAck)
 	}
-	joinEmbedBytes, _ := json.Marshal(joinCard.Data.Embeds[0])
+	joinFollowup := mockDiscordSess.lastFollowup()
+	if joinFollowup == nil || joinFollowup.Flags&discordgo.MessageFlagsEphemeral == 0 || len(joinFollowup.Embeds) == 0 {
+		t.Fatalf("expected ephemeral Join Card embed in followup, got %+v", joinFollowup)
+	}
+	joinEmbedBytes, _ := json.Marshal(joinFollowup.Embeds[0])
 	if !strings.Contains(string(joinEmbedBytes), "e2e-realm.duckdns.org") {
 		t.Fatalf("expected DDNS domain in Join Card embed, got %s", string(joinEmbedBytes))
 	}

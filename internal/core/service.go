@@ -66,6 +66,7 @@ type Dependencies struct {
 	Doctor          DoctorRunner
 	LogIngestor     LogIngestor
 	PlayerOverride  ManualPlayerOverride
+	TraceStore      TraceStore
 	DiskFreeFunc    func(path string) (totalBytes, freeBytes uint64, err error)
 	ChownFunc       func(path string, uid, gid int) error
 	StartupTimeout  time.Duration // Override for fast tests (0 => manifest default / 180s)
@@ -363,6 +364,61 @@ func (s *Service) ListAudit(ctx context.Context, limit int) ([]AuditEntry, error
 // Store exposes the underlying store for read-only inspection or lower-level coordination.
 func (s *Service) Store() Store {
 	return s.deps.Store
+}
+
+// TraceStore exposes the configured TraceStore, if any.
+func (s *Service) TraceStore() TraceStore {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.deps.TraceStore
+}
+
+// RecordTrace records a structured trace event if a TraceStore is configured.
+func (s *Service) RecordTrace(ev TraceEvent) {
+	ts := s.TraceStore()
+	if ts == nil {
+		return
+	}
+	ts.Record(ev)
+}
+
+// ListTraces returns matching trace events in chronological order, or nil if no TraceStore is configured.
+func (s *Service) ListTraces(filter TraceFilter) []TraceEvent {
+	ts := s.TraceStore()
+	if ts == nil {
+		return nil
+	}
+	return ts.List(filter)
+}
+
+// SubscribeTraces subscribes to live matching trace events.
+// If no TraceStore is configured, it returns an already-closed channel and a no-op cancel function.
+func (s *Service) SubscribeTraces(filter TraceFilter) (<-chan TraceEvent, func()) {
+	ts := s.TraceStore()
+	if ts == nil {
+		ch := make(chan TraceEvent)
+		close(ch)
+		return ch, func() {}
+	}
+	return ts.Subscribe(filter)
+}
+
+// VerboseTracing reports whether verbose debug tracing is currently enabled.
+func (s *Service) VerboseTracing() bool {
+	ts := s.TraceStore()
+	if ts == nil {
+		return false
+	}
+	return ts.Verbose()
+}
+
+// SetVerboseTracing toggles verbose debug tracing at runtime if a TraceStore is configured.
+func (s *Service) SetVerboseTracing(enabled bool) {
+	ts := s.TraceStore()
+	if ts == nil {
+		return
+	}
+	ts.SetVerbose(enabled)
 }
 
 // Notify fans out a NotificationEvent to all configured notifiers.

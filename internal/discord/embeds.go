@@ -6,25 +6,44 @@ import (
 	"fmt"
 	"net"
 	"sort"
+	"strconv"
 	"strings"
+	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/Ehan1213/realmkeep/internal/core"
 	"github.com/bwmarrin/discordgo"
 )
 
-const statusEmbedFooter = "RealmKeep Status"
+const (
+	statusEmbedFooter          = "RealmKeep Status"
+	statusQueryTimeout         = 1500 * time.Millisecond
+	discordMaxMessageRunes     = 2000
+	discordMaxEmbedTitleRunes  = 256
+	discordMaxEmbedDescRunes   = 4096
+	discordMaxEmbedFields      = 25
+	discordMaxFieldNameRunes   = 256
+	discordMaxFieldValueRunes  = 1024
+	discordMaxButtonLabelRunes = 80
+	discordMaxCustomIDBytes    = 100
+	emptyEmbedFieldFallback    = "—"
+)
 
 func (b *Bot) buildStatusPayload(ctx context.Context, svc *core.Service) (*discordgo.MessageEmbed, []discordgo.MessageComponent) {
-	return b.buildStatusPayloadFiltered(ctx, svc, "")
+	return b.buildStatusPayloadFiltered(ctx, svc, "", "")
 }
 
-func (b *Bot) buildFilteredStatusEmbed(ctx context.Context, svc *core.Service, filterSlug string) *discordgo.MessageEmbed {
-	embed, _ := b.buildStatusPayloadFiltered(ctx, svc, filterSlug)
+func (b *Bot) buildFilteredStatusEmbed(ctx context.Context, svc *core.Service, filterSlug, traceID string) *discordgo.MessageEmbed {
+	embed, _ := b.buildStatusPayloadFiltered(ctx, svc, filterSlug, traceID)
 	return embed
 }
 
-func (b *Bot) buildStatusPayloadFiltered(ctx context.Context, svc *core.Service, filterSlug string) (*discordgo.MessageEmbed, []discordgo.MessageComponent) {
+func (b *Bot) buildStatusPayloadFiltered(ctx context.Context, svc *core.Service, filterSlug, traceID string) (*discordgo.MessageEmbed, []discordgo.MessageComponent) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
 	var instances []core.Instance
 	var hosts []core.Host
 	if svc != nil {
@@ -64,8 +83,6 @@ func (b *Bot) buildStatusPayloadFiltered(ctx context.Context, svc *core.Service,
 	color := 0x5865f2
 	anyRunning := false
 	anyCrashed := false
-	fields := make([]*discordgo.MessageEmbedField, 0, len(filtered))
-
 	for _, inst := range filtered {
 		if inst.Status == core.StatusRunning {
 			anyRunning = true
@@ -73,15 +90,23 @@ func (b *Bot) buildStatusPayloadFiltered(ctx context.Context, svc *core.Service,
 		if inst.Status == core.StatusCrashed {
 			anyCrashed = true
 		}
+	}
 
+	displayed := filtered
+	if len(displayed) > discordMaxEmbedFields {
+		displayed = filtered[:discordMaxEmbedFields]
+	}
+
+	playerTexts := b.queryRunningPlayersBounded(ctx, svc, displayed, traceID)
+
+	fields := make([]*discordgo.MessageEmbedField, 0, len(displayed))
+	for _, inst := range displayed {
 		playerText := "0/0"
-		if inst.Status == core.StatusRunning && svc != nil {
-			if _, _, _, ps, err := svc.GetInstanceStatus(ctx, inst.ID); err == nil && ps != nil {
-				playerText = fmt.Sprintf("%d/%d", ps.Online, ps.Max)
-			}
+		if p, ok := playerTexts[inst.ID]; ok && p != "" {
+			playerText = p
 		}
 
-		name := fmt.Sprintf("%s (%s)", inst.DisplayName, inst.Slug)
+		name := fmt.Sprintf("%s (%s)", fallbackStr(inst.DisplayName, inst.Slug), fallbackStr(inst.Slug, inst.ID))
 		if inst.UpdateAvailable {
 			name += " [Update Available]"
 		}
@@ -98,11 +123,7 @@ func (b *Bot) buildStatusPayloadFiltered(ctx context.Context, svc *core.Service,
 			val += fmt.Sprintf("\nError: %s", truncate(inst.LastError, 160))
 		}
 
-		fields = append(fields, &discordgo.MessageEmbedField{
-			Name:   truncate(name, 256),
-			Value:  truncate(val, 1024),
-			Inline: true,
-		})
+		fields = append(fields, safeEmbedField(name, val, true))
 	}
 
 	if anyCrashed {
@@ -118,11 +139,13 @@ func (b *Bot) buildStatusPayloadFiltered(ctx context.Context, svc *core.Service,
 		} else {
 			desc += "\nNo game servers deployed yet."
 		}
+	} else if len(filtered) > len(displayed) {
+		desc += fmt.Sprintf("\nShowing first %d of %d servers.", len(displayed), len(filtered))
 	}
 
 	embed := &discordgo.MessageEmbed{
-		Title:       "RealmKeep Server Status",
-		Description: desc,
+		Title:       truncate("RealmKeep Server Status", discordMaxEmbedTitleRunes),
+		Description: truncate(desc, discordMaxEmbedDescRunes),
 		Color:       color,
 		Fields:      fields,
 		Footer:      &discordgo.MessageEmbedFooter{Text: statusEmbedFooter},
@@ -131,6 +154,85 @@ func (b *Bot) buildStatusPayloadFiltered(ctx context.Context, svc *core.Service,
 
 	components := buildStatusComponents(filtered)
 	return embed, components
+}
+
+// queryRunningPlayersBounded queries player counts concurrently for all running instances
+// under a strict 1.5s timeout so slow Docker stats / player queries cannot block status embeds.
+func (b *Bot) queryRunningPlayersBounded(ctx context.Context, svc *core.Service, instances []core.Instance, traceID string) map[string]string {
+	out := make(map[string]string)
+	if svc == nil || len(instances) == 0 {
+		return out
+	}
+
+	var running []core.Instance
+	for _, inst := range instances {
+		if inst.Status == core.StatusRunning {
+			running = append(running, inst)
+		}
+	}
+	if len(running) == 0 {
+		return out
+	}
+
+	queryStart := time.Now()
+	queryCtx, cancel := context.WithTimeout(ctx, statusQueryTimeout)
+	defer cancel()
+
+	var mu sync.Mutex
+	results := make(map[string]string, len(running))
+	var wg sync.WaitGroup
+
+	for _, inst := range running {
+		wg.Add(1)
+		go func(instanceID string) {
+			defer wg.Done()
+			if _, _, _, ps, err := svc.GetInstanceStatus(queryCtx, instanceID); err == nil && ps != nil {
+				mu.Lock()
+				results[instanceID] = fmt.Sprintf("%d/%d", ps.Online, ps.Max)
+				mu.Unlock()
+			}
+		}(inst.ID)
+	}
+
+	done := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(done)
+	}()
+
+	timedOut := false
+	select {
+	case <-done:
+	case <-queryCtx.Done():
+		timedOut = true
+	}
+
+	mu.Lock()
+	for k, v := range results {
+		out[k] = v
+	}
+	responded := len(out)
+	mu.Unlock()
+
+	status := "ok"
+	if timedOut {
+		status = "timeout"
+	}
+	b.emitTrace(core.TraceEvent{
+		TraceID:    traceID,
+		Event:      "status.query",
+		Level:      core.TraceLevelDebug,
+		DurationMs: time.Since(queryStart).Milliseconds(),
+		Status:     status,
+		Message:    fmt.Sprintf("Queried player counts for %d running server(s)", len(running)),
+		Fields: map[string]string{
+			"running_count":   strconv.Itoa(len(running)),
+			"responded_count": strconv.Itoa(responded),
+			"timed_out":       strconv.FormatBool(timedOut),
+		},
+	})
+
+	return out
 }
 
 func buildStatusComponents(instances []core.Instance) []discordgo.MessageComponent {
@@ -153,15 +255,15 @@ func buildStatusComponents(instances []core.Instance) []discordgo.MessageCompone
 			rows = append(rows, discordgo.ActionsRow{
 				Components: []discordgo.MessageComponent{
 					discordgo.Button{
-						Label:    truncate(wakeLabel, 80),
+						Label:    truncate(wakeLabel, discordMaxButtonLabelRunes),
 						Style:    discordgo.SuccessButton,
-						CustomID: customIDWakePrefix + inst.Slug,
+						CustomID: capBytesUTF8(customIDWakePrefix+inst.Slug, discordMaxCustomIDBytes),
 						Disabled: inst.Status == core.StatusRunning || inst.Status == core.StatusStarting,
 					},
 					discordgo.Button{
-						Label:    truncate(joinLabel, 80),
+						Label:    truncate(joinLabel, discordMaxButtonLabelRunes),
 						Style:    discordgo.SecondaryButton,
-						CustomID: customIDJoinPrefix + inst.Slug,
+						CustomID: capBytesUTF8(customIDJoinPrefix+inst.Slug, discordMaxCustomIDBytes),
 					},
 				},
 			})
@@ -176,15 +278,15 @@ func buildStatusComponents(instances []core.Instance) []discordgo.MessageCompone
 			inst := instances[j]
 			btns = append(btns,
 				discordgo.Button{
-					Label:    truncate("▶ Wake "+inst.Slug, 80),
+					Label:    truncate("▶ Wake "+inst.Slug, discordMaxButtonLabelRunes),
 					Style:    discordgo.SuccessButton,
-					CustomID: customIDWakePrefix + inst.Slug,
+					CustomID: capBytesUTF8(customIDWakePrefix+inst.Slug, discordMaxCustomIDBytes),
 					Disabled: inst.Status == core.StatusRunning || inst.Status == core.StatusStarting,
 				},
 				discordgo.Button{
-					Label:    truncate("📋 Join "+inst.Slug, 80),
+					Label:    truncate("📋 Join "+inst.Slug, discordMaxButtonLabelRunes),
 					Style:    discordgo.SecondaryButton,
-					CustomID: customIDJoinPrefix + inst.Slug,
+					CustomID: capBytesUTF8(customIDJoinPrefix+inst.Slug, discordMaxCustomIDBytes),
 				},
 			)
 		}
@@ -208,58 +310,30 @@ func (b *Bot) buildJoinCardEmbed(ctx context.Context, svc *core.Service, inst *c
 	modpack := firstNonEmptyStr(cfg["MODPACK"], env["MODPACK"])
 
 	fields := []*discordgo.MessageEmbedField{
-		{
-			Name:   "Server",
-			Value:  inst.DisplayName,
-			Inline: true,
-		},
-		{
-			Name:   "Game",
-			Value:  inst.GameID,
-			Inline: true,
-		},
-		{
-			Name:   "Status",
-			Value:  formatStatusLabel(inst.Status),
-			Inline: true,
-		},
-		{
-			Name:   "Address",
-			Value:  fmt.Sprintf("`%s`", connectStr),
-			Inline: true,
-		},
-		{
-			Name:   "Version",
-			Value:  fmt.Sprintf("`%s`", version),
-			Inline: true,
-		},
+		safeEmbedField("Server", inst.DisplayName, true),
+		safeEmbedField("Game", inst.GameID, true),
+		safeEmbedField("Status", formatStatusLabel(inst.Status), true),
+		safeEmbedField("Address", fmt.Sprintf("`%s`", connectStr), true),
+		safeEmbedField("Version", fmt.Sprintf("`%s`", version), true),
 	}
 	if portStr != "" {
-		fields = append(fields, &discordgo.MessageEmbedField{
-			Name:   "Port",
-			Value:  fmt.Sprintf("`%s`", portStr),
-			Inline: true,
-		})
+		fields = append(fields, safeEmbedField("Port", fmt.Sprintf("`%s`", portStr), true))
 	}
 	if modpack != "" {
-		fields = append(fields, &discordgo.MessageEmbedField{
-			Name:   "Modpack",
-			Value:  modpack,
-			Inline: false,
-		})
+		fields = append(fields, safeEmbedField("Modpack", modpack, false))
 	}
 	if strings.EqualFold(inst.GameID, "dragonwilds") {
 		worldName := firstNonEmptyStr(cfg["DefaultWorldName"], cfg["SERVER_NAME"], inst.DisplayName)
-		fields = append(fields, &discordgo.MessageEmbedField{
-			Name:   "How to Join (Dragonwilds)",
-			Value:  fmt.Sprintf("In RuneScape: Dragonwilds, search the in-game server list for **%s** (world/server name) to connect.", worldName),
-			Inline: false,
-		})
+		fields = append(fields, safeEmbedField(
+			"How to Join (Dragonwilds)",
+			fmt.Sprintf("In RuneScape: Dragonwilds, search the in-game server list for **%s** (world/server name) to connect.", worldName),
+			false,
+		))
 	}
 
 	return &discordgo.MessageEmbed{
-		Title:       fmt.Sprintf("Join Info: %s", inst.DisplayName),
-		Description: fmt.Sprintf("Connection details for `%s`", inst.Slug),
+		Title:       truncate(fmt.Sprintf("Join Info: %s", fallbackStr(inst.DisplayName, inst.Slug)), discordMaxEmbedTitleRunes),
+		Description: truncate(fmt.Sprintf("Connection details for `%s`", fallbackStr(inst.Slug, inst.ID)), discordMaxEmbedDescRunes),
 		Color:       0x3498db,
 		Fields:      fields,
 		Timestamp:   time.Now().UTC().Format(time.RFC3339),
@@ -269,10 +343,11 @@ func (b *Bot) buildJoinCardEmbed(ctx context.Context, svc *core.Service, inst *c
 func buildNotificationMessage(cfg BotConfig, event core.NotificationEvent) *discordgo.MessageSend {
 	var content string
 	var allowed *discordgo.MessageAllowedMentions
-	if strings.TrimSpace(cfg.AdminRoleID) != "" {
-		content = fmt.Sprintf("<@&%s>", cfg.AdminRoleID)
+	adminRoleID := strings.TrimSpace(cfg.AdminRoleID)
+	if adminRoleID != "" {
+		content = fmt.Sprintf("<@&%s>", adminRoleID)
 		allowed = &discordgo.MessageAllowedMentions{
-			Roles: []string{cfg.AdminRoleID},
+			Roles: []string{adminRoleID},
 		}
 	}
 
@@ -298,7 +373,7 @@ func buildNotificationMessage(cfg BotConfig, event core.NotificationEvent) *disc
 		}
 	}
 
-	fields := make([]*discordgo.MessageEmbedField, 0, len(event.Fields)+4)
+	fields := make([]*discordgo.MessageEmbedField, 0, minInt(len(event.Fields)+4, discordMaxEmbedFields))
 	if len(event.Fields) > 0 {
 		keys := make([]string, 0, len(event.Fields))
 		for k := range event.Fields {
@@ -309,11 +384,7 @@ func buildNotificationMessage(cfg BotConfig, event core.NotificationEvent) *disc
 			if len(fields) >= 20 {
 				break
 			}
-			fields = append(fields, &discordgo.MessageEmbedField{
-				Name:   truncate(k, 256),
-				Value:  truncate(fallbackStr(event.Fields[k], "-"), 1024),
-				Inline: true,
-			})
+			fields = append(fields, safeEmbedField(k, event.Fields[k], true))
 		}
 	}
 
@@ -323,33 +394,19 @@ func buildNotificationMessage(cfg BotConfig, event core.NotificationEvent) *disc
 		if d.Code != "" {
 			diagTitle = fmt.Sprintf("[%s] %s", d.Code, d.Title)
 		}
-		fields = append(fields, &discordgo.MessageEmbedField{
-			Name:   "Diagnosis",
-			Value:  truncate(diagTitle, 1024),
-			Inline: false,
-		})
-		if d.Summary != "" {
-			fields = append(fields, &discordgo.MessageEmbedField{
-				Name:   "Summary",
-				Value:  truncate(d.Summary, 1024),
-				Inline: false,
-			})
+		if len(fields) < discordMaxEmbedFields {
+			fields = append(fields, safeEmbedField("Diagnosis", diagTitle, false))
 		}
-		if d.Suggestion != "" {
-			fields = append(fields, &discordgo.MessageEmbedField{
-				Name:   "Suggested Action",
-				Value:  truncate(d.Suggestion, 1024),
-				Inline: false,
-			})
+		if d.Summary != "" && len(fields) < discordMaxEmbedFields {
+			fields = append(fields, safeEmbedField("Summary", d.Summary, false))
 		}
-		if len(d.LogTail) > 0 {
+		if d.Suggestion != "" && len(fields) < discordMaxEmbedFields {
+			fields = append(fields, safeEmbedField("Suggested Action", d.Suggestion, false))
+		}
+		if len(d.LogTail) > 0 && len(fields) < discordMaxEmbedFields {
 			joined := strings.Join(d.LogTail, "\n")
 			tailBlock := fmt.Sprintf("```\n%s\n```", truncate(joined, 1000))
-			fields = append(fields, &discordgo.MessageEmbedField{
-				Name:   "Log Tail",
-				Value:  truncate(tailBlock, 1024),
-				Inline: false,
-			})
+			fields = append(fields, safeEmbedField("Log Tail", tailBlock, false))
 		}
 	}
 
@@ -359,17 +416,27 @@ func buildNotificationMessage(cfg BotConfig, event core.NotificationEvent) *disc
 	}
 
 	embed := &discordgo.MessageEmbed{
-		Title:       truncate(title, 256),
-		Description: truncate(event.Message, 4096),
+		Title:       truncate(title, discordMaxEmbedTitleRunes),
+		Description: truncate(event.Message, discordMaxEmbedDescRunes),
 		Color:       color,
 		Fields:      fields,
 		Timestamp:   ts.UTC().Format(time.RFC3339),
 	}
 
 	return &discordgo.MessageSend{
-		Content:         content,
+		Content:         truncate(content, discordMaxMessageRunes),
 		Embeds:          []*discordgo.MessageEmbed{embed},
 		AllowedMentions: allowed,
+	}
+}
+
+func safeEmbedField(name, value string, inline bool) *discordgo.MessageEmbedField {
+	n := fallbackStr(strings.TrimSpace(name), emptyEmbedFieldFallback)
+	v := fallbackStr(strings.TrimSpace(value), emptyEmbedFieldFallback)
+	return &discordgo.MessageEmbedField{
+		Name:   truncate(n, discordMaxFieldNameRunes),
+		Value:  truncate(v, discordMaxFieldValueRunes),
+		Inline: inline,
 	}
 }
 
@@ -492,7 +559,7 @@ func formatStatusLabel(st core.InstanceStatus) string {
 	case core.StatusRollingBack:
 		return "⏪ Rolling Back"
 	default:
-		return string(st)
+		return fallbackStr(string(st), emptyEmbedFieldFallback)
 	}
 }
 
@@ -521,14 +588,31 @@ func fallbackStr(v, def string) string {
 	return v
 }
 
-func truncate(s string, max int) string {
-	if max <= 0 || len(s) <= max {
+// truncate limits s to at most maxRunes Unicode code points, never splitting a UTF-8 rune.
+func truncate(s string, maxRunes int) string {
+	if maxRunes <= 0 || utf8.RuneCountInString(s) <= maxRunes {
 		return s
 	}
-	if max <= 3 {
-		return s[:max]
+	runes := []rune(s)
+	if maxRunes <= 3 {
+		return string(runes[:maxRunes])
 	}
-	return s[:max-3] + "..."
+	return string(runes[:maxRunes-3]) + "..."
+}
+
+// capBytesUTF8 truncates s to at most maxBytes bytes without splitting any multi-byte UTF-8 rune.
+func capBytesUTF8(s string, maxBytes int) string {
+	if maxBytes <= 0 || len(s) <= maxBytes {
+		return s
+	}
+	n := 0
+	for i := range s {
+		if i > maxBytes {
+			break
+		}
+		n = i
+	}
+	return s[:n]
 }
 
 func minInt(a, b int) int {
