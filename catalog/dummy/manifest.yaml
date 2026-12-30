@@ -1,0 +1,92 @@
+id: dummy
+name: Dummy Game (Dev/E2E Simulator)
+description: Lightweight realmkeep simulator for fast local development, crash testing, and E2E verification.
+image: realmkeep/dummy-game:dev
+steam_app_id: "2394010"
+query_mode: dummy
+update_mode: steam-acf
+startup_timeout_sec: 15
+ram_formula:
+  base_mb: 32
+  per_player_mb: 8
+  recommended_mb: 64
+  warning_below_mb: 16
+ports:
+  - purpose: rest
+    protocol: tcp
+    container_port: 8212
+    default_host: 8212
+    internal: true
+    exact_port_match: false
+config_schema:
+  - key: SIM_GAME_MODE
+    label: Simulator Mode
+    type: string
+    default: all
+    env_var: SIM_GAME_MODE
+  - key: SIM_SERVER_NAME
+    label: Server Name
+    type: string
+    default: dummy-realm
+    env_var: SIM_SERVER_NAME
+  - key: FAKE_RAM_MB
+    label: Fake RAM Allocation (MB)
+    type: int
+    default: "32"
+    env_var: FAKE_RAM_MB
+  - key: SIM_APP_ID
+    label: Steam App ID
+    type: string
+    default: "2394010"
+    env_var: SIM_APP_ID
+    advanced: true
+  - key: SIM_BUILD_ID
+    label: Simulated Build ID
+    type: string
+    default: "1000001"
+    env_var: SIM_BUILD_ID
+    advanced: true
+  - key: OWNER_ID
+    label: Owner ID
+    type: string
+    env_var: OWNER_ID
+  - key: SIM_REQUIRE_OWNER_ID
+    label: Require OWNER_ID on Start
+    type: bool
+    default: "false"
+    env_var: SIM_REQUIRE_OWNER_ID
+    advanced: true
+  - key: ADMIN_PASSWORD
+    label: Admin / REST Password
+    type: password
+    default: secret
+    env_var: ADMIN_PASSWORD
+  - key: SIM_CRASH_ON_START
+    label: Simulate Crash on Start
+    type: bool
+    default: "false"
+    env_var: SIM_CRASH_ON_START
+    advanced: true
+  - key: SIM_CRASH_EXIT_CODE
+    label: Simulated Crash Exit Code
+    type: int
+    default: "1"
+    env_var: SIM_CRASH_EXIT_CODE
+    advanced: true
+  - key: SIM_CRASH_REASON
+    label: Simulated Crash Reason
+    type: string
+    env_var: SIM_CRASH_REASON
+    advanced: true
+  - key: SIM_STARTUP_DELAY_MS
+    label: Simulated Startup Delay (ms)
+    type: int
+    default: "0"
+    env_var: SIM_STARTUP_DELAY_MS
+    advanced: true
+save_import:
+  required_files:
+    - level.dat
+  target_subdir: world
+  world_name_config_key: SIM_SERVER_NAME
+join_notes: Dummy simulator exposes /healthz, /sim/*, and mock Palworld REST endpoints on 127.0.0.1.

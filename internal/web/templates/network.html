@@ -1,0 +1,79 @@
+{{define "title"}}Network &amp; Diagnostics — realmkeep{{end}}
+{{define "content"}}
+<div class="card">
+  <h2>Port-Forwarding &amp; Binding Table</h2>
+  <p class="muted">Ports marked <strong>Internal</strong> bind strictly to <code>127.0.0.1</code> and must not be forwarded publicly.</p>
+  {{if not .Ports}}
+  <p class="muted">No ports allocated yet.</p>
+  {{else}}
+  <table>
+    <thead>
+      <tr>
+        <th>Instance</th>
+        <th>Purpose</th>
+        <th>Protocol</th>
+        <th>Host Port</th>
+        <th>Container Port</th>
+        <th>Bind Scope</th>
+        <th>Probe</th>
+      </tr>
+    </thead>
+    <tbody>
+      {{range .Ports}}
+      <tr>
+        <td><a href="/instances/{{.Port.InstanceID}}">{{.InstanceSlug}}</a></td>
+        <td>{{.Port.Purpose}}</td>
+        <td class="mono">{{.Port.Protocol}}</td>
+        <td class="mono">{{.Port.HostPort}}</td>
+        <td class="mono">{{.Port.ContainerPort}}</td>
+        <td>
+          {{if eq .Port.BindAddr "127.0.0.1"}}
+          <span class="badge warn">Internal (127.0.0.1)</span>
+          {{else}}
+          <span class="badge ok">Public ({{.Port.BindAddr}})</span>
+          {{end}}
+        </td>
+        <td>
+          {{if ne .Port.BindAddr "127.0.0.1"}}
+          <form class="inline" method="post" action="/network/probe">
+            <input type="hidden" name="port" value="{{.Port.HostPort}}">
+            <input type="hidden" name="protocol" value="{{.Port.Protocol}}">
+            <button class="btn sm" type="submit">Test Reachability</button>
+          </form>
+          {{else}}
+          <span class="muted">Loopback only</span>
+          {{end}}
+        </td>
+      </tr>
+      {{end}}
+    </tbody>
+  </table>
+  {{end}}
+</div>
+
+<div class="card">
+  <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:0.5rem;">
+    <h3 style="margin:0;">realmkeep doctor</h3>
+    <form class="inline" method="post" action="/network/doctor">
+      <button class="btn primary" type="submit">Run Doctor Checks</button>
+    </form>
+  </div>
+  {{if .ProbeResult}}
+  <div class="alert {{if .ProbeReachable}}ok{{else}}warn{{end}}" style="margin-top:0.75rem;">{{.ProbeResult}}</div>
+  {{end}}
+  {{if .DoctorReport}}
+  <table style="margin-top:0.75rem;">
+    <thead><tr><th>Check</th><th>Status</th><th>Summary</th></tr></thead>
+    <tbody>
+      {{range .DoctorReport.Checks}}
+      <tr>
+        <td><strong>{{.Name}}</strong></td>
+        <td><span class="badge {{.Status}}">{{.Status}}</span></td>
+        <td>{{.Summary}}{{if .Suggestion}}<div class="help">{{.Suggestion}}</div>{{end}}</td>
+      </tr>
+      {{end}}
+    </tbody>
+  </table>
+  {{end}}
+</div>
+{{end}}

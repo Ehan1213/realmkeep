@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"path/filepath"
+	"sync"
 	"testing"
 
 	"github.com/Ehan1213/realmkeep/internal/core"
@@ -179,5 +180,86 @@ func TestStoreCRUDAndConstraints(t *testing.T) {
 	backups, err = st.ListBackups(ctx, inst.ID)
 	if err != nil || len(backups) != 0 {
 		t.Fatalf("expected 0 backups after cascade delete, got %d (err=%v)", len(backups), err)
+	}
+}
+
+func TestStoreConcurrentOpenOnExistingFileDB(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "concurrent.db")
+
+	// Seed DB first so migrations already exist, then open concurrently as multiple CLI invocations would.
+	seed, err := store.Open(ctx, dbPath)
+	if err != nil {
+		t.Fatalf("seed open: %v", err)
+	}
+	_ = seed.Close()
+
+	const callers = 6
+	var wg sync.WaitGroup
+	errs := make(chan error, callers)
+	for i := 0; i < callers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			s, err := store.Open(ctx, dbPath)
+			if s != nil {
+				_ = s.Close()
+			}
+			errs <- err
+		}()
+	}
+	wg.Wait()
+	close(errs)
+
+	for err := range errs {
+		if err != nil {
+			t.Fatalf("concurrent store.Open failed: %v", err)
+		}
+	}
+}
+
+func TestStoreConcurrentOpenOnBrandNewFileDB(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "brandnew.db")
+
+	const callers = 10
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	errs := make(chan error, callers)
+	for i := 0; i < callers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			s, err := store.Open(ctx, dbPath)
+			if s != nil {
+				_ = s.Close()
+			}
+			errs <- err
+		}()
+	}
+	close(start)
+	wg.Wait()
+	close(errs)
+
+	for err := range errs {
+		if err != nil {
+			t.Fatalf("concurrent brand-new store.Open failed: %v", err)
+		}
+	}
+
+	// Verify DB is healthy and migrations were recorded cleanly.
+	s, err := store.Open(ctx, dbPath)
+	if err != nil {
+		t.Fatalf("re-open after concurrent init failed: %v", err)
+	}
+	defer s.Close()
+
+	versions, err := s.AppliedMigrations(ctx)
+	if err != nil {
+		t.Fatalf("AppliedMigrations: %v", err)
+	}
+	if len(versions) != 1 || versions[0] != "0001_initial.sql" {
+		t.Fatalf("expected [0001_initial.sql], got %v", versions)
 	}
 }

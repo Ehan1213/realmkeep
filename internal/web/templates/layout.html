@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{{block "title" .}}realmkeep{{end}}</title>
+  <link rel="stylesheet" href="/static/app.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <a href="/" style="color: inherit;">realmkeep</a>
+      {{if .Version}}<span class="brand-version">{{.Version}}</span>{{end}}
+    </div>
+    {{if .Authenticated}}
+    <nav class="nav">
+      <a href="/" {{if eq .Nav "dashboard"}}class="active"{{end}}>Dashboard</a>
+      <a href="/instances/new" {{if eq .Nav "deploy"}}class="active"{{end}}>Deploy</a>
+      <a href="/backups" {{if eq .Nav "backups"}}class="active"{{end}}>Backups</a>
+      <a href="/network" {{if eq .Nav "network"}}class="active"{{end}}>Network</a>
+      <a href="/settings" {{if eq .Nav "settings"}}class="active"{{end}}>Settings</a>
+      <form class="inline" method="post" action="/logout">
+        <button class="btn sm" type="submit">Log out</button>
+      </form>
+    </nav>
+    {{end}}
+  </header>
+  <main class="container">
+    {{if .FlashError}}
+    <div class="alert bad"><strong>Error:</strong> {{.FlashError}}</div>
+    {{end}}
+    {{if .FlashSuccess}}
+    <div class="alert ok">{{.FlashSuccess}}</div>
+    {{end}}
+    {{block "content" .}}{{end}}
+  </main>
+  <script src="/static/app.js" defer></script>
+</body>
+</html>

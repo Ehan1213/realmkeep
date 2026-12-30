@@ -1,0 +1,88 @@
+id: palworld
+name: Palworld
+description: Dedicated Palworld server using thijsvanloef/palworld-server-docker with built-in REST API.
+image: thijsvanloef/palworld-server-docker:latest
+steam_app_id: "2394010"
+query_mode: rest
+update_mode: steam-acf
+startup_timeout_sec: 300
+ram_formula:
+  base_mb: 6144
+  per_player_mb: 512
+  recommended_mb: 12288
+  warning_below_mb: 8192
+  warning_text: "Palworld typically consumes 8-16+ GB RAM; consider enabling swap or stopping idle servers."
+ports:
+  - purpose: game
+    protocol: udp
+    container_port: 8211
+    default_host: 8211
+    internal: false
+    exact_port_match: false
+  - purpose: query
+    protocol: udp
+    container_port: 27015
+    default_host: 27015
+    internal: false
+    exact_port_match: false
+  - purpose: rest
+    protocol: tcp
+    container_port: 8212
+    default_host: 8212
+    internal: true
+    exact_port_match: false
+config_schema:
+  - key: SERVER_NAME
+    label: Server Name
+    type: string
+    default: Realmkeep Palworld
+    env_var: SERVER_NAME
+  - key: SERVER_PASSWORD
+    label: Join Password
+    type: password
+    env_var: SERVER_PASSWORD
+  - key: ADMIN_PASSWORD
+    label: Admin / REST API Password
+    type: password
+    default: realmkeep-admin
+    env_var: ADMIN_PASSWORD
+    advanced: true
+  - key: MAX_PLAYERS
+    label: Max Players
+    type: int
+    default: "16"
+    env_var: MAX_PLAYERS
+  - key: REST_API_ENABLED
+    label: Enable REST API
+    type: bool
+    default: "true"
+    env_var: REST_API_ENABLED
+    advanced: true
+  - key: BACKUP_ENABLED
+    label: Built-in World Backups
+    type: bool
+    default: "true"
+    env_var: BACKUP_ENABLED
+  - key: BACKUP_CRON_EXPRESSION
+    label: Built-in Backup Cron
+    type: string
+    default: 0 */6 * * *
+    env_var: BACKUP_CRON_EXPRESSION
+    advanced: true
+  - key: PERIODIC_RESTART_ENABLED
+    label: Periodic Restart
+    type: bool
+    default: "false"
+    env_var: PERIODIC_RESTART_ENABLED
+  - key: DEDICATED_SERVER_NAME
+    label: Dedicated World Folder Name
+    type: string
+    env_var: DEDICATED_SERVER_NAME
+    advanced: true
+save_import:
+  required_files:
+    - Level.sav
+  target_subdir: Pal/Saved/SaveGames/0/ImportedWorld
+  world_name_config_key: DEDICATED_SERVER_NAME
+mod_dir: Pal/Content/Paks
+join_notes: Connect via Join Multiplayer Game -> enter IP:Port at the bottom of the server browser.

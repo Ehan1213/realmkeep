@@ -1,6 +1,10 @@
 package core
 
-import "errors"
+import (
+	"errors"
+	"fmt"
+	"strings"
+)
 
 var (
 	// ErrNotFound indicates a requested record does not exist.
@@ -18,3 +22,31 @@ var (
 	// ErrNotImplemented marks scaffolded Phase 1-5 methods not yet implemented.
 	ErrNotImplemented = errors.New("not implemented")
 )
+
+// RAMInsufficientError wraps ErrInsufficientRAM with a structured breakdown of active instances.
+type RAMInsufficientError struct {
+	NeededMB    int64              `json:"needed_mb"`
+	AvailableMB int64              `json:"available_mb"`
+	Active      []RAMBreakdownItem `json:"active"`
+}
+
+// Error formats a human-readable summary including active RAM consumers.
+func (e *RAMInsufficientError) Error() string {
+	if e == nil {
+		return ErrInsufficientRAM.Error()
+	}
+	base := fmt.Sprintf("%s: need %d MB, available %d MB", ErrInsufficientRAM.Error(), e.NeededMB, e.AvailableMB)
+	if len(e.Active) == 0 {
+		return base
+	}
+	parts := make([]string, 0, len(e.Active))
+	for _, item := range e.Active {
+		parts = append(parts, fmt.Sprintf("%s (%d MB, %d players)", item.Slug, item.RAMReservationMB, item.OnlinePlayers))
+	}
+	return base + "; active: " + strings.Join(parts, ", ")
+}
+
+// Unwrap allows errors.Is(err, ErrInsufficientRAM) to match.
+func (e *RAMInsufficientError) Unwrap() error {
+	return ErrInsufficientRAM
+}

@@ -1,0 +1,90 @@
+{{define "title"}}Settings — realmkeep{{end}}
+{{define "content"}}
+<div class="grid">
+  <div class="card">
+    <h2>Discord Bot &amp; Retention Settings</h2>
+    <form method="post" action="/settings">
+      <div class="field">
+        <label><input type="checkbox" name="discord_enabled" value="true" {{if .Discord.Enabled}}checked{{end}}> Enable Embedded Discord Bot</label>
+      </div>
+      <div class="field">
+        <label for="discord_token">Discord Bot Token</label>
+        <input id="discord_token" name="discord_token" type="password" value="{{.DiscordTokenDisplay}}" placeholder="Leave unchanged or paste new token">
+      </div>
+      <div class="field">
+        <label for="discord_guild_id">Guild ID</label>
+        <input id="discord_guild_id" name="discord_guild_id" type="text" value="{{.Discord.GuildID}}">
+      </div>
+      <div class="field">
+        <label for="discord_status_channel_id">Status Channel ID</label>
+        <input id="discord_status_channel_id" name="discord_status_channel_id" type="text" value="{{.Discord.StatusChannelID}}">
+      </div>
+      <div class="field">
+        <label for="discord_admin_alert_channel_id">Admin Alert Channel ID</label>
+        <input id="discord_admin_alert_channel_id" name="discord_admin_alert_channel_id" type="text" value="{{.Discord.AdminAlertChannelID}}">
+      </div>
+      <div class="field">
+        <label for="discord_player_role_id">@Player Role ID</label>
+        <input id="discord_player_role_id" name="discord_player_role_id" type="text" value="{{.Discord.PlayerRoleID}}">
+      </div>
+      <div class="field">
+        <label for="discord_admin_role_id">@Admin Role ID</label>
+        <input id="discord_admin_role_id" name="discord_admin_role_id" type="text" value="{{.Discord.AdminRoleID}}">
+      </div>
+      <div class="field">
+        <label for="backup_retention_count">Backup Retention Count (per instance)</label>
+        <input id="backup_retention_count" name="backup_retention_count" type="number" value="{{.RetentionCount}}">
+      </div>
+      <div class="field">
+        <label for="disk_warn_percent">Disk Alert Threshold (%)</label>
+        <input id="disk_warn_percent" name="disk_warn_percent" type="number" value="{{.DiskWarnPercent}}">
+      </div>
+      <div class="field">
+        <label for="disk_min_free_percent">Minimum Free Disk Headroom (%)</label>
+        <input id="disk_min_free_percent" name="disk_min_free_percent" type="number" value="{{.DiskMinFreePercent}}">
+      </div>
+      <button class="btn primary" type="submit">Save Settings</button>
+    </form>
+  </div>
+
+  <div>
+    <div class="card">
+      <h2>Export Configuration (realmkeep.yaml)</h2>
+      <p class="muted">Export your declarative host, settings, and server definitions. Leave passphrase empty for a redacted YAML or provide a passphrase for <code>age</code> encryption.</p>
+      <form method="post" action="/settings/export">
+        <div class="field">
+          <label><input type="checkbox" name="include_secrets" value="true"> Include unredacted secrets</label>
+        </div>
+        <div class="field">
+          <label for="export_passphrase">age Encryption Passphrase (Optional)</label>
+          <input id="export_passphrase" name="passphrase" type="password" placeholder="Optional scrypt passphrase">
+        </div>
+        <button class="btn primary" type="submit">Download realmkeep.yaml</button>
+      </form>
+    </div>
+
+    <div class="card">
+      <h2>Import Configuration</h2>
+      <form method="post" action="/settings/import" enctype="multipart/form-data">
+        <div class="field">
+          <label for="import_file">realmkeep.yaml or .age File</label>
+          <input id="import_file" name="file" type="file" required>
+        </div>
+        <div class="field">
+          <label for="import_passphrase">Decryption Passphrase (if encrypted)</label>
+          <input id="import_passphrase" name="passphrase" type="password">
+        </div>
+        <button class="btn" type="submit">Import Configuration</button>
+      </form>
+    </div>
+
+    <div class="card">
+      <h2>Self-Update</h2>
+      <p class="muted">Current version: <span class="mono">{{.Version}}</span></p>
+      <form method="post" action="/settings/self-update">
+        <button class="btn" type="submit">Check &amp; Apply Self-Update</button>
+      </form>
+    </div>
+  </div>
+</div>
+{{end}}

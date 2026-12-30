@@ -44,15 +44,20 @@ func Open(ctx context.Context, path string) (*SQLiteStore, error) {
 	db.SetMaxIdleConns(1)
 
 	pragmas := []string{
-		"PRAGMA foreign_keys = ON;",
 		"PRAGMA busy_timeout = 5000;",
-		"PRAGMA synchronous = NORMAL;",
 	}
 	if path != ":memory:" {
-		pragmas = append([]string{"PRAGMA journal_mode = WAL;"}, pragmas...)
+		pragmas = append(pragmas, "PRAGMA journal_mode = WAL;")
 	}
+	pragmas = append(pragmas,
+		"PRAGMA foreign_keys = ON;",
+		"PRAGMA synchronous = NORMAL;",
+	)
 	for _, p := range pragmas {
-		if _, err := db.ExecContext(ctx, p); err != nil {
+		if err := retryOnBusy(ctx, func() error {
+			_, err := db.ExecContext(ctx, p)
+			return err
+		}); err != nil {
 			_ = db.Close()
 			return nil, fmt.Errorf("exec pragma %q: %w", p, err)
 		}
@@ -109,6 +114,45 @@ func isConstraintErr(err error) bool {
 	return strings.Contains(msg, "UNIQUE constraint failed") ||
 		strings.Contains(msg, "CHECK constraint failed") ||
 		strings.Contains(msg, "FOREIGN KEY constraint failed")
+}
+
+func isBusyErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "database is locked") ||
+		strings.Contains(msg, "sqlite_busy") ||
+		strings.Contains(msg, "database table is locked") ||
+		strings.Contains(msg, "sqlite_locked")
+}
+
+func retryOnBusy(ctx context.Context, fn func() error) error {
+	const maxWait = 5 * time.Second
+	deadline := time.Now().Add(maxWait)
+	backoff := 10 * time.Millisecond
+	for {
+		err := fn()
+		if err == nil || !isBusyErr(err) {
+			return err
+		}
+		if time.Now().After(deadline) {
+			return err
+		}
+		timer := time.NewTimer(backoff)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return ctx.Err()
+		case <-timer.C:
+		}
+		if backoff < 100*time.Millisecond {
+			backoff *= 2
+			if backoff > 100*time.Millisecond {
+				backoff = 100 * time.Millisecond
+			}
+		}
+	}
 }
 
 // UpsertHost inserts or updates a host record.

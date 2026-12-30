@@ -4,11 +4,12 @@ BIN_DIR := bin
 DEV_DATA_DIR ?= $(CURDIR)/.dev-data
 LISTEN_ADDR ?= 127.0.0.1:8080
 
-.PHONY: help build build-dummy dev dev-dummy dummy-image test-unit tidy fmt vet clean
+.PHONY: help build build-dummy dev dev-dummy dummy-image test-unit test-e2e tidy fmt vet clean
 
 help:
 	@echo "realmkeep targets:"
 	@echo "  make test-unit    Run fast unit tests with race detector"
+	@echo "  make test-e2e     Build dummy-game and run Tier 2 E2E test suite"
 	@echo "  make dev          Run realmkeep daemon locally against $(DEV_DATA_DIR)"
 	@echo "  make dev-dummy    Run dummy-game simulator locally on :8212"
 	@echo "  make build        Build $(BIN_DIR)/realmkeep and $(BIN_DIR)/dummy-game"
@@ -42,6 +43,9 @@ dummy-image:
 test-unit:
 	$(GO) test -race -count=1 ./...
 
+test-e2e: build-dummy
+	$(GO) test -race -count=1 -tags=e2e ./e2e/...
+
 tidy:
 	$(GO) mod tidy
 
@@ -49,7 +53,7 @@ fmt:
 	$(GO) fmt ./...
 
 vet:
-	$(GO) vet ./...
+	$(GO) vet -tags=e2e ./...
 
 clean:
 	rm -rf $(BIN_DIR) $(DEV_DATA_DIR)

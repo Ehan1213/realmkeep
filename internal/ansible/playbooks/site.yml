@@ -1,0 +1,37 @@
+---
+- name: Provision and harden realmkeep host
+  hosts: all
+  become: true
+  vars:
+    realmkeep_user: realmkeep
+    realmkeep_uid: 1000
+    realmkeep_gid: 1000
+    data_path: "{{ realmkeep_data_path | default('/srv/realmkeep/data') }}"
+    backup_path: "{{ realmkeep_backup_path | default('/srv/realmkeep/backups') }}"
+    allowed_ports: "{{ realmkeep_allowed_ports | default([]) }}"
+    enable_tailscale: "{{ realmkeep_enable_tailscale | default(false) }}"
+    tailscale_auth_key: "{{ realmkeep_tailscale_auth_key | default('') }}"
+    ddns_domain: "{{ realmkeep_ddns_domain | default('') }}"
+    ddns_update_url: "{{ realmkeep_ddns_update_url | default('') }}"
+  roles:
+    - role: base
+      tags:
+        - base
+    - role: firewall
+      tags:
+        - firewall
+    - role: docker_hardening
+      tags:
+        - docker
+        - docker_hardening
+    - role: storage
+      tags:
+        - storage
+    - role: tailscale
+      tags:
+        - tailscale
+      when: enable_tailscale | bool
+    - role: ddns
+      tags:
+        - ddns
+      when: (ddns_domain | string | length) > 0

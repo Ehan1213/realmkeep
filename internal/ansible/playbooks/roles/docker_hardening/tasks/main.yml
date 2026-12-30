@@ -1,0 +1,37 @@
+---
+- name: Ensure /etc/docker directory exists
+  ansible.builtin.file:
+    path: /etc/docker
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+
+- name: Write hardened Docker daemon.json with log rotation
+  ansible.builtin.copy:
+    dest: /etc/docker/daemon.json
+    owner: root
+    group: root
+    mode: "0644"
+    content: |
+      {
+        "log-driver": "json-file",
+        "log-opts": {
+          "max-size": "10m",
+          "max-file": "3"
+        }
+      }
+  register: docker_daemon_json
+
+- name: Add realmkeep user to docker group
+  ansible.builtin.user:
+    name: "{{ realmkeep_user }}"
+    groups: docker
+    append: true
+
+- name: Restart Docker daemon when daemon.json changed
+  ansible.builtin.systemd:
+    name: docker
+    state: restarted
+    enabled: true
+  when: docker_daemon_json.changed

@@ -1,0 +1,50 @@
+---
+- name: Install DDNS updater script
+  ansible.builtin.copy:
+    dest: /usr/local/bin/realmkeep-ddns-update
+    owner: root
+    group: root
+    mode: "0750"
+    content: |
+      #!/usr/bin/env bash
+      set -euo pipefail
+      if [[ -n "{{ ddns_update_url }}" ]]; then
+        curl -fsS --max-time 15 "{{ ddns_update_url }}" >/dev/null
+      fi
+
+- name: Configure systemd service for DDNS updates
+  ansible.builtin.copy:
+    dest: /etc/systemd/system/realmkeep-ddns.service
+    mode: "0644"
+    content: |
+      [Unit]
+      Description=Realmkeep DDNS Update ({{ ddns_domain }})
+      After=network-online.target
+      Wants=network-online.target
+
+      [Service]
+      Type=oneshot
+      ExecStart=/usr/local/bin/realmkeep-ddns-update
+
+- name: Configure systemd timer for periodic DDNS updates
+  ansible.builtin.copy:
+    dest: /etc/systemd/system/realmkeep-ddns.timer
+    mode: "0644"
+    content: |
+      [Unit]
+      Description=Periodic Realmkeep DDNS Refresh
+
+      [Timer]
+      OnBootSec=1m
+      OnUnitActiveSec=5m
+      Persistent=true
+
+      [Install]
+      WantedBy=timers.target
+
+- name: Enable and start realmkeep-ddns timer
+  ansible.builtin.systemd:
+    name: realmkeep-ddns.timer
+    enabled: true
+    state: started
+    daemon_reload: true

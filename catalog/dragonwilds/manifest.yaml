@@ -1,0 +1,59 @@
+id: dragonwilds
+name: "RuneScape: Dragonwilds"
+description: "Dedicated RuneScape: Dragonwilds server requiring OWNER_ID and exact 1:1 UDP port mappings."
+image: ghcr.io/runescape/rsdw-dedicated:latest
+steam_app_id: "4019830"
+query_mode: log-parser
+update_mode: steam-acf
+startup_timeout_sec: 300
+ram_formula:
+  base_mb: 2048
+  per_player_mb: 1024
+  recommended_mb: 6144
+  warning_below_mb: 4096
+  warning_text: "Dragonwilds uses roughly 2 GB base RAM plus 1 GB per connected player."
+ports:
+  - purpose: game
+    protocol: udp
+    container_port: 7777
+    default_host: 7777
+    internal: false
+    exact_port_match: true
+  - purpose: query
+    protocol: udp
+    container_port: 8888
+    default_host: 8888
+    internal: false
+    exact_port_match: true
+config_schema:
+  - key: OWNER_ID
+    label: Owner ID
+    type: string
+    required: true
+    help: Required platform/Steam Owner ID for Dragonwilds dedicated server startup.
+    env_var: OWNER_ID
+  - key: SERVER_NAME
+    label: Server Name
+    type: string
+    default: Realmkeep Dragonwilds
+    env_var: SERVER_NAME
+  - key: SERVER_PASSWORD
+    label: Server Password
+    type: password
+    env_var: SERVER_PASSWORD
+  - key: MAX_PLAYERS
+    label: Max Players
+    type: int
+    default: "8"
+    env_var: MAX_PLAYERS
+  - key: DefaultWorldName
+    label: Default World Name
+    type: string
+    default: RealmWorld
+    env_var: DefaultWorldName
+save_import:
+  required_extensions:
+    - .sav
+  target_subdir: RSDragonwilds/Saved/SaveGames
+  world_name_config_key: DefaultWorldName
+join_notes: In Dragonwilds, search the in-game server list for the server name / world name.

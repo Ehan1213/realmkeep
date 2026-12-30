@@ -1,0 +1,14 @@
+{{define "title"}}Sign In — realmkeep{{end}}
+{{define "content"}}
+<div class="card" style="max-width: 440px; margin: 2rem auto;">
+  <h2>Sign In to realmkeep</h2>
+  <p class="muted">Enter your administrator password to manage game servers on this host.</p>
+  <form method="post" action="/login">
+    <div class="field">
+      <label for="password">Admin Password</label>
+      <input id="password" name="password" type="password" autocomplete="current-password" required autofocus>
+    </div>
+    <button class="btn primary" type="submit">Sign In</button>
+  </form>
+</div>
+{{end}}

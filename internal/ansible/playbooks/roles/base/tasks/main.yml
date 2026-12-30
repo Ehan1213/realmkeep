@@ -1,0 +1,39 @@
+---
+- name: Ensure realmkeep group exists with GID 1000
+  ansible.builtin.group:
+    name: "{{ realmkeep_user }}"
+    gid: "{{ realmkeep_gid }}"
+    state: present
+
+- name: Ensure realmkeep user exists with UID 1000
+  ansible.builtin.user:
+    name: "{{ realmkeep_user }}"
+    uid: "{{ realmkeep_uid }}"
+    group: "{{ realmkeep_user }}"
+    shell: /bin/bash
+    create_home: true
+    state: present
+
+- name: Install baseline system packages
+  ansible.builtin.apt:
+    name:
+      - ca-certificates
+      - curl
+      - gnupg
+      - iptables
+      - openssh-server
+      - smartmontools
+      - ufw
+    state: present
+    update_cache: true
+
+- name: Create realmkeep configuration and state directories
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: directory
+    owner: "{{ realmkeep_user }}"
+    group: "{{ realmkeep_user }}"
+    mode: "0755"
+  loop:
+    - /etc/realmkeep
+    - /var/lib/realmkeep

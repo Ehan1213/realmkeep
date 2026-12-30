@@ -1,0 +1,33 @@
+services:
+  {{ .Instance.Slug }}:
+    image: {{ yamlQuote .Image }}
+    container_name: {{ yamlQuote .ContainerName }}
+    restart: "no"
+{{- if .Ports }}
+    ports:
+{{- range .Ports }}
+      - {{ yamlQuote (printf "%s:%d:%d/%s" .BindAddr .HostPort .ContainerPort .Protocol) }}
+{{- end }}
+{{- end }}
+    environment:
+      PUID: {{ yamlQuote (printf "%d" .PUID) }}
+      PGID: {{ yamlQuote (printf "%d" .PGID) }}
+      UID: {{ yamlQuote (printf "%d" .PUID) }}
+      GID: {{ yamlQuote (printf "%d" .PGID) }}
+      ENABLE_RCON: "true"
+{{- range .EnvPairs }}
+{{- if and (ne .Key "UID") (ne .Key "GID") (ne .Key "ENABLE_RCON") }}
+      {{ .Key }}: {{ yamlQuote .Value }}
+{{- end }}
+{{- end }}
+    volumes:
+      - {{ yamlQuote (printf "%s:/data" .DataDir) }}
+{{- if .MemLimit }}
+    mem_limit: {{ yamlQuote .MemLimit }}
+{{- end }}
+{{- if .MemReserve }}
+    mem_reservation: {{ yamlQuote .MemReserve }}
+{{- end }}
+{{- if .CPUs }}
+    cpus: {{ .CPUs }}
+{{- end }}

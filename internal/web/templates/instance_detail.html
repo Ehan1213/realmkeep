@@ -1,0 +1,165 @@
+{{define "title"}}{{.Instance.DisplayName}} — realmkeep{{end}}
+{{define "content"}}
+<div class="card">
+  <div style="display:flex; justify-content:space-between; align-items:flex-start; flex-wrap:wrap; gap:0.75rem;">
+    <div>
+      <h2 style="margin-bottom:0.2rem;">{{.Instance.DisplayName}}</h2>
+      <div class="muted mono">{{.Instance.Slug}} · {{.Instance.GameID}} · {{.Instance.Image}}</div>
+    </div>
+    <div>
+      <span class="badge {{.Instance.Status}}">{{.Instance.Status}}</span>
+      {{if .Instance.UpdateAvailable}}<span class="badge info">Update Available ({{.Instance.AvailableVersion}})</span>{{end}}
+    </div>
+  </div>
+
+  {{if .Diagnosis}}
+  <div class="alert bad" style="margin-top:0.85rem;">
+    <strong>{{.Diagnosis.Title}} ({{.Diagnosis.Code}})</strong>
+    <div>{{.Diagnosis.Summary}}</div>
+    {{if .Diagnosis.Suggestion}}<div class="help" style="color:#fecaca;">Suggestion: {{.Diagnosis.Suggestion}}</div>{{end}}
+  </div>
+  {{else if .Instance.LastError}}
+  <div class="alert warn" style="margin-top:0.85rem;">
+    <strong>Last Error:</strong> {{.Instance.LastError}}
+  </div>
+  {{end}}
+
+  {{if .JoinNotes}}
+  <div class="alert" style="margin-top:0.75rem;">{{.JoinNotes}}</div>
+  {{end}}
+
+  <div class="btn-row">
+    <form class="inline" method="post" action="/instances/{{.Instance.ID}}/start"><button class="btn primary" type="submit">Start</button></form>
+    <form class="inline" method="post" action="/instances/{{.Instance.ID}}/stop"><button class="btn" type="submit">Stop</button></form>
+    <form class="inline" method="post" action="/instances/{{.Instance.ID}}/stop"><input type="hidden" name="force" value="true"><button class="btn" type="submit">Force Stop</button></form>
+    <form class="inline" method="post" action="/instances/{{.Instance.ID}}/restart"><button class="btn" type="submit">Restart</button></form>
+    <form class="inline" method="post" action="/instances/{{.Instance.ID}}/backup"><button class="btn" type="submit">Backup Now</button></form>
+    <form class="inline" method="post" action="/instances/{{.Instance.ID}}/update"><button class="btn" type="submit">Update</button></form>
+    <form class="inline" method="post" action="/instances/{{.Instance.ID}}/delete"><button class="btn danger" type="submit">Delete</button></form>
+  </div>
+</div>
+
+<div class="grid">
+  <div class="card">
+    <h3>Status &amp; Ports</h3>
+    <div class="stat-row"><span>Players</span><span>{{if .Players}}{{.Players.Online}}{{if gt .Players.Max 0}} / {{.Players.Max}}{{end}} ({{.Players.Source}}){{else}}—{{end}}</span></div>
+    <div class="stat-row"><span>RAM</span><span>{{if .Stats}}{{.Stats.MemoryUsageMB}} MB used / {{end}}{{.Instance.RAMReservationMB}} MB reserved (limit {{.Instance.RAMLimitMB}} MB)</span></div>
+    <div class="stat-row"><span>Data Dir</span><span class="mono">{{.Instance.DataDir}}</span></div>
+    <div class="stat-row"><span>Rollback Attempts</span><span>{{.Instance.RollbackAttempts}}</span></div>
+    {{if .Ports}}
+    <table style="margin-top:0.75rem;">
+      <thead><tr><th>Purpose</th><th>Proto</th><th>Host</th><th>Container</th><th>Bind</th></tr></thead>
+      <tbody>
+        {{range .Ports}}
+        <tr>
+          <td>{{.Purpose}}</td>
+          <td class="mono">{{.Protocol}}</td>
+          <td class="mono">{{.HostPort}}</td>
+          <td class="mono">{{.ContainerPort}}</td>
+          <td class="mono">{{.BindAddr}}</td>
+        </tr>
+        {{end}}
+      </tbody>
+    </table>
+    {{end}}
+  </div>
+
+  {{if .ShowPlayerOverride}}
+  <div class="card">
+    <h3>Manual Player Count Override</h3>
+    <p class="muted">For log-tracked servers (e.g. Dragonwilds), manually override or reset the tracked online player count.</p>
+    <form method="post" action="/instances/{{.Instance.ID}}/players/override">
+      <input type="hidden" name="action" value="set">
+      <div class="field">
+        <label for="count">Online Player Count</label>
+        <input id="count" name="count" type="number" min="0" value="{{if .Players}}{{.Players.Online}}{{else}}0{{end}}">
+      </div>
+      <div class="btn-row">
+        <button class="btn primary" type="submit">Set Override</button>
+      </div>
+    </form>
+    <form method="post" action="/instances/{{.Instance.ID}}/players/override" style="margin-top:0.5rem;">
+      <input type="hidden" name="action" value="clear">
+      <button class="btn" type="submit">Reset to Log Tracker</button>
+    </form>
+  </div>
+  {{end}}
+</div>
+
+<div class="card">
+  <h3>Live Console Logs</h3>
+  <pre class="logbox" data-sse-logs="/instances/{{.Instance.ID}}/logs">{{if .InitialLogs}}{{.InitialLogs}}{{else}}Waiting for logs...{{end}}</pre>
+</div>
+
+<div class="grid">
+  <div class="card">
+    <h3>Smart Import Existing World</h3>
+    <p class="muted">Upload a <code>.zip</code>, <code>.tar.gz</code>, or <code>.tar.zst</code> world save. Automatically validates save files, sets UID/GID 1000, creates a checkpoint, and restarts safely.</p>
+    <form class="dropzone" method="post" action="/instances/{{.Instance.ID}}/import-world" enctype="multipart/form-data">
+      <div class="field">
+        <label for="world_file">World Save Archive</label>
+        <input id="world_file" name="file" type="file" accept=".zip,.tar.gz,.tgz,.tar.zst" required>
+      </div>
+      <button class="btn primary" type="submit">Import World</button>
+    </form>
+  </div>
+
+  {{if .SupportsMods}}
+  <div class="card">
+    <h3>Upload Mod / Plugin</h3>
+    <p class="muted">Uploads directly into <code>{{.ModDir}}</code> with a pre-mod checkpoint and bounded auto-rollback.</p>
+    <form class="dropzone" method="post" action="/instances/{{.Instance.ID}}/mods" enctype="multipart/form-data">
+      <div class="field">
+        <label for="mod_file">Mod File (.jar, .pak, .zip)</label>
+        <input id="mod_file" name="file" type="file" required>
+      </div>
+      <button class="btn primary" type="submit">Upload Mod</button>
+    </form>
+  </div>
+  {{end}}
+</div>
+
+<div class="card">
+  <h3>Configuration (80/20 &amp; Advanced Raw Editor)</h3>
+  <form method="post" action="/instances/{{.Instance.ID}}/config">
+    <input type="hidden" name="mode" value="form">
+    {{range .ConfigFields}}
+    <div class="field">
+      <label for="cfg_{{.Key}}">{{.Label}} <span class="muted mono">({{.Key}})</span></label>
+      {{if eq .Type "enum"}}
+      <select id="cfg_{{.Key}}" name="cfg_{{.Key}}">
+        {{$cur := .Value}}
+        {{range .Options}}
+        <option value="{{.}}" {{if eq . $cur}}selected{{end}}>{{.}}</option>
+        {{end}}
+      </select>
+      {{else if eq .Type "bool"}}
+      <select id="cfg_{{.Key}}" name="cfg_{{.Key}}">
+        <option value="true" {{if or (eq .Value "true") (eq .Value "TRUE")}}selected{{end}}>true</option>
+        <option value="false" {{if or (eq .Value "false") (eq .Value "FALSE")}}selected{{end}}>false</option>
+      </select>
+      {{else}}
+      <input id="cfg_{{.Key}}" name="cfg_{{.Key}}" type="{{if eq .Type "password"}}password{{else}}text{{end}}" value="{{.Value}}">
+      {{end}}
+    </div>
+    {{end}}
+    <button class="btn primary" type="submit">Save Config &amp; Restart</button>
+  </form>
+
+  <details style="margin-top:1rem;">
+    <summary style="cursor:pointer; font-weight:600;">Advanced Raw Key=Value / INI / Env Editor</summary>
+    <form method="post" action="/instances/{{.Instance.ID}}/config" style="margin-top:0.75rem;">
+      <input type="hidden" name="mode" value="raw">
+      <div class="field">
+        <label for="raw_config">Config Key=Value Pairs</label>
+        <textarea id="raw_config" name="raw_config" rows="8" class="mono">{{.RawConfig}}</textarea>
+      </div>
+      <div class="field">
+        <label for="raw_env">Extra Env Key=Value Pairs</label>
+        <textarea id="raw_env" name="raw_env" rows="5" class="mono">{{.RawEnv}}</textarea>
+      </div>
+      <button class="btn primary" type="submit">Apply Raw Config &amp; Restart</button>
+    </form>
+  </details>
+</div>
+{{end}}

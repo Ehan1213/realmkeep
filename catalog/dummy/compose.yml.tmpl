@@ -1,0 +1,31 @@
+services:
+  {{ .Instance.Slug }}:
+    image: {{ yamlQuote .Image }}
+    container_name: {{ yamlQuote .ContainerName }}
+    restart: "no"
+{{- if .Ports }}
+    ports:
+{{- range .Ports }}
+      - {{ yamlQuote (printf "%s:%d:%d/%s" .BindAddr .HostPort .ContainerPort .Protocol) }}
+{{- end }}
+{{- end }}
+    environment:
+      PUID: {{ yamlQuote (printf "%d" .PUID) }}
+      PGID: {{ yamlQuote (printf "%d" .PGID) }}
+      SIM_DATA_DIR: "/data"
+{{- range .EnvPairs }}
+{{- if ne .Key "SIM_DATA_DIR" }}
+      {{ .Key }}: {{ yamlQuote .Value }}
+{{- end }}
+{{- end }}
+    volumes:
+      - {{ yamlQuote (printf "%s:/data" .DataDir) }}
+{{- if .MemLimit }}
+    mem_limit: {{ yamlQuote .MemLimit }}
+{{- end }}
+{{- if .MemReserve }}
+    mem_reservation: {{ yamlQuote .MemReserve }}
+{{- end }}
+{{- if .CPUs }}
+    cpus: {{ .CPUs }}
+{{- end }}

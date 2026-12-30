@@ -16,15 +16,6 @@ var migrationsFS embed.FS
 
 // Migrate applies all pending embedded SQL migrations in lexicographical order.
 func (s *SQLiteStore) Migrate(ctx context.Context) error {
-	if _, err := s.db.ExecContext(ctx, `
-		CREATE TABLE IF NOT EXISTS schema_migrations (
-			version    TEXT PRIMARY KEY,
-			applied_at TEXT NOT NULL
-		)
-	`); err != nil {
-		return fmt.Errorf("create schema_migrations table: %w", err)
-	}
-
 	entries, err := fs.ReadDir(migrationsFS, "migrations")
 	if err != nil {
 		return fmt.Errorf("read embedded migrations: %w", err)
@@ -38,30 +29,71 @@ func (s *SQLiteStore) Migrate(ctx context.Context) error {
 	}
 	sort.Strings(files)
 
-	for _, name := range files {
-		applied, err := s.isMigrationApplied(ctx, name)
+	return retryOnBusy(ctx, func() error {
+		conn, err := s.db.Conn(ctx)
 		if err != nil {
 			return err
 		}
-		if applied {
-			continue
+		defer conn.Close()
+
+		if _, err := conn.ExecContext(ctx, "BEGIN IMMEDIATE"); err != nil {
+			return fmt.Errorf("begin immediate migration tx: %w", err)
 		}
 
-		sqlBytes, err := fs.ReadFile(migrationsFS, "migrations/"+name)
-		if err != nil {
-			return fmt.Errorf("read migration %s: %w", name, err)
+		committed := false
+		defer func() {
+			if !committed {
+				_, _ = conn.ExecContext(context.Background(), "ROLLBACK")
+			}
+		}()
+
+		if _, err := conn.ExecContext(ctx, `
+			CREATE TABLE IF NOT EXISTS schema_migrations (
+				version    TEXT PRIMARY KEY,
+				applied_at TEXT NOT NULL
+			)
+		`); err != nil {
+			return fmt.Errorf("create schema_migrations table: %w", err)
 		}
 
-		if err := s.applyMigration(ctx, name, string(sqlBytes)); err != nil {
-			return fmt.Errorf("apply migration %s: %w", name, err)
+		for _, name := range files {
+			applied, err := isMigrationAppliedConn(ctx, conn, name)
+			if err != nil {
+				return err
+			}
+			if applied {
+				continue
+			}
+
+			sqlBytes, err := fs.ReadFile(migrationsFS, "migrations/"+name)
+			if err != nil {
+				return fmt.Errorf("read migration %s: %w", name, err)
+			}
+
+			if _, err := conn.ExecContext(ctx, string(sqlBytes)); err != nil {
+				return fmt.Errorf("apply migration %s: %w", name, err)
+			}
+			if _, err := conn.ExecContext(
+				ctx,
+				`INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (?, ?)`,
+				name,
+				time.Now().UTC().Format(time.RFC3339Nano),
+			); err != nil {
+				return fmt.Errorf("record migration %s: %w", name, err)
+			}
 		}
-	}
-	return nil
+
+		if _, err := conn.ExecContext(ctx, "COMMIT"); err != nil {
+			return fmt.Errorf("commit migration tx: %w", err)
+		}
+		committed = true
+		return nil
+	})
 }
 
-func (s *SQLiteStore) isMigrationApplied(ctx context.Context, version string) (bool, error) {
+func isMigrationAppliedConn(ctx context.Context, conn *sql.Conn, version string) (bool, error) {
 	var found string
-	err := s.db.QueryRowContext(ctx, `SELECT version FROM schema_migrations WHERE version = ?`, version).Scan(&found)
+	err := conn.QueryRowContext(ctx, `SELECT version FROM schema_migrations WHERE version = ?`, version).Scan(&found)
 	if err == sql.ErrNoRows {
 		return false, nil
 	}
@@ -69,27 +101,6 @@ func (s *SQLiteStore) isMigrationApplied(ctx context.Context, version string) (b
 		return false, fmt.Errorf("check migration %s: %w", version, err)
 	}
 	return true, nil
-}
-
-func (s *SQLiteStore) applyMigration(ctx context.Context, version, script string) error {
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-
-	if _, err := tx.ExecContext(ctx, script); err != nil {
-		return err
-	}
-	if _, err := tx.ExecContext(
-		ctx,
-		`INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)`,
-		version,
-		time.Now().UTC().Format(time.RFC3339Nano),
-	); err != nil {
-		return err
-	}
-	return tx.Commit()
 }
 
 // AppliedMigrations returns the list of applied migration versions in order.

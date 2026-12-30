@@ -1,0 +1,107 @@
+{{define "title"}}Deploy Server — realmkeep{{end}}
+{{define "content"}}
+<div class="card">
+  <h2>Deploy Game Server</h2>
+  <p class="muted">Select a game from the catalog and configure 80/20 settings.</p>
+
+  <div class="btn-row" style="margin-bottom:1rem;">
+    {{range .Games}}
+    <a class="btn {{if eq $.SelectedGame.ID .ID}}primary{{end}}" href="/instances/new?game={{.ID}}">{{.Name}}</a>
+    {{end}}
+  </div>
+
+  {{if .SelectedGame}}
+  <div class="alert">
+    <strong>{{.SelectedGame.Name}}</strong> — {{.SelectedGame.Description}}
+    {{if .SelectedGame.RAMFormula.WarningText}}<div class="help">{{.SelectedGame.RAMFormula.WarningText}}</div>{{end}}
+  </div>
+
+  <form method="post" action="/instances">
+    <input type="hidden" name="game_id" value="{{.SelectedGame.ID}}">
+    <div class="grid">
+      <div class="field">
+        <label for="slug">Instance Slug</label>
+        <input id="slug" name="slug" type="text" value="{{.DefaultSlug}}" required>
+        <span class="help">Alphanumeric, '-', '_', '.' (used for directory &amp; container name).</span>
+      </div>
+      <div class="field">
+        <label for="display_name">Display Name</label>
+        <input id="display_name" name="display_name" type="text" value="{{.SelectedGame.Name}}" required>
+      </div>
+      <div class="field">
+        <label for="ram_reservation_mb">RAM Reservation (MB)</label>
+        <input id="ram_reservation_mb" name="ram_reservation_mb" type="number" value="{{.RAMReservationMB}}">
+      </div>
+      <div class="field">
+        <label for="ram_limit_mb">RAM Limit (MB)</label>
+        <input id="ram_limit_mb" name="ram_limit_mb" type="number" value="{{.RAMLimitMB}}">
+      </div>
+      <div class="field">
+        <label for="cpu_limit">CPU Limit (cores)</label>
+        <input id="cpu_limit" name="cpu_limit" type="text" value="{{.CPULimit}}">
+      </div>
+      <div class="field">
+        <label for="idle_timeout_min">Idle Auto-Stop (minutes, 0 = disabled)</label>
+        <input id="idle_timeout_min" name="idle_timeout_min" type="number" value="0">
+      </div>
+    </div>
+
+    <div class="field">
+      <label><input type="checkbox" name="auto_start" value="true"> Auto-start on host boot</label>
+      <label><input type="checkbox" name="start_after_deploy" value="true"> Start server immediately after deploy</label>
+    </div>
+
+    <h3>Ports</h3>
+    <div class="grid">
+      {{range .SelectedGame.Ports}}
+      <div class="field">
+        <label for="port_{{.Purpose}}">{{.Purpose}} ({{.Protocol}}, container {{.ContainerPort}})</label>
+        <input id="port_{{.Purpose}}" name="port_{{.Purpose}}" type="number" value="{{.DefaultHost}}" {{if .ExactPortMatch}}readonly{{end}}>
+        <span class="help">{{if .Internal}}Internal only (127.0.0.1){{else if .ExactPortMatch}}Exact 1:1 port match required{{else}}Public port{{end}}</span>
+      </div>
+      {{end}}
+    </div>
+
+    <h3>Configuration</h3>
+    {{range .BasicFields}}
+    <div class="field">
+      <label for="cfg_{{.Key}}">{{.Label}}{{if .Required}} *{{end}}</label>
+      {{if eq .Type "enum"}}
+      <select id="cfg_{{.Key}}" name="cfg_{{.Key}}">
+        {{$def := .Default}}
+        {{range .Options}}
+        <option value="{{.}}" {{if eq . $def}}selected{{end}}>{{.}}</option>
+        {{end}}
+      </select>
+      {{else if eq .Type "bool"}}
+      <select id="cfg_{{.Key}}" name="cfg_{{.Key}}">
+        <option value="true" {{if or (eq .Default "true") (eq .Default "TRUE")}}selected{{end}}>true</option>
+        <option value="false" {{if or (eq .Default "false") (eq .Default "FALSE")}}selected{{end}}>false</option>
+      </select>
+      {{else if eq .Type "password"}}
+      <input id="cfg_{{.Key}}" name="cfg_{{.Key}}" type="password" value="{{.Default}}" {{if .Required}}required{{end}}>
+      {{else}}
+      <input id="cfg_{{.Key}}" name="cfg_{{.Key}}" type="text" value="{{.Default}}" {{if .Required}}required{{end}}>
+      {{end}}
+      {{if .Help}}<span class="help">{{.Help}}</span>{{end}}
+    </div>
+    {{end}}
+
+    {{if .AdvancedFields}}
+    <details style="margin-bottom:1rem;">
+      <summary style="cursor:pointer; font-weight:600; margin-bottom:0.75rem;">Advanced Settings</summary>
+      {{range .AdvancedFields}}
+      <div class="field">
+        <label for="cfg_{{.Key}}">{{.Label}}</label>
+        <input id="cfg_{{.Key}}" name="cfg_{{.Key}}" type="{{if eq .Type "password"}}password{{else}}text{{end}}" value="{{.Default}}">
+        {{if .Help}}<span class="help">{{.Help}}</span>{{end}}
+      </div>
+      {{end}}
+    </details>
+    {{end}}
+
+    <button class="btn primary" type="submit">Deploy Instance</button>
+  </form>
+  {{end}}
+</div>
+{{end}}

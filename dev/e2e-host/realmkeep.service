@@ -1,0 +1,16 @@
+[Unit]
+Description=RealmKeep Game Server Appliance Daemon
+Documentation=https://github.com/Ehan1213/realmkeep
+After=network-online.target docker.service ssh.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=root
+ExecStart=/usr/local/bin/realmkeep serve --data-dir /srv/realmkeep --db /var/lib/realmkeep/realmkeep.db --listen 0.0.0.0:8080
+Restart=on-failure
+RestartSec=5
+LimitNOFILE=1048576
+
+[Install]
+WantedBy=multi-user.target

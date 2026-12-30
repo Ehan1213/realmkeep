@@ -216,3 +216,146 @@ type CrashDiagnosis struct {
 	ExitCode   int      `json:"exit_code"`
 	LogTail    []string `json:"log_tail,omitempty"`
 }
+
+// GameManifest defines a supported game in catalog/<game>/manifest.yaml.
+type GameManifest struct {
+	ID                string         `json:"id" yaml:"id"`
+	Name              string         `json:"name" yaml:"name"`
+	Description       string         `json:"description" yaml:"description"`
+	Image             string         `json:"image" yaml:"image"`
+	SteamAppID        string         `json:"steam_app_id,omitempty" yaml:"steam_app_id,omitempty"`
+	QueryMode         string         `json:"query_mode" yaml:"query_mode"`   // "slp" | "rest" | "log-parser" | "dummy"
+	UpdateMode        string         `json:"update_mode" yaml:"update_mode"` // "mojang-papermc" | "steam-acf" | "none"
+	StartupTimeoutSec int            `json:"startup_timeout_sec" yaml:"startup_timeout_sec"`
+	RAMFormula        RAMFormula     `json:"ram_formula" yaml:"ram_formula"`
+	Ports             []PortSpec     `json:"ports" yaml:"ports"`
+	ConfigSchema      []ConfigField  `json:"config_schema" yaml:"config_schema"`
+	PreBackupHooks    []string       `json:"pre_backup_hooks,omitempty" yaml:"pre_backup_hooks,omitempty"`
+	PostBackupHooks   []string       `json:"post_backup_hooks,omitempty" yaml:"post_backup_hooks,omitempty"`
+	SaveImport        SaveImportRule `json:"save_import" yaml:"save_import"`
+	ModDir            string         `json:"mod_dir,omitempty" yaml:"mod_dir,omitempty"`
+	JoinNotes         string         `json:"join_notes,omitempty" yaml:"join_notes,omitempty"`
+}
+
+// RAMFormula describes recommended and warning memory thresholds for a game.
+type RAMFormula struct {
+	BaseMB        int64  `json:"base_mb" yaml:"base_mb"`
+	PerPlayerMB   int64  `json:"per_player_mb" yaml:"per_player_mb"`
+	RecommendedMB int64  `json:"recommended_mb" yaml:"recommended_mb"`
+	WarningBelow  int64  `json:"warning_below_mb" yaml:"warning_below_mb"`
+	WarningText   string `json:"warning_text,omitempty" yaml:"warning_text,omitempty"`
+}
+
+// PortSpec defines a port requirement in a game manifest.
+type PortSpec struct {
+	Purpose        string `json:"purpose" yaml:"purpose"`   // "game" | "query" | "rcon" | "rest"
+	Protocol       string `json:"protocol" yaml:"protocol"` // "tcp" | "udp"
+	ContainerPort  int    `json:"container_port" yaml:"container_port"`
+	DefaultHost    int    `json:"default_host" yaml:"default_host"`
+	Internal       bool   `json:"internal" yaml:"internal"`                 // true => BindAddr MUST be "127.0.0.1"
+	ExactPortMatch bool   `json:"exact_port_match" yaml:"exact_port_match"` // true => HostPort == ContainerPort
+}
+
+// ConfigField describes an 80/20 configuration field in a game manifest.
+type ConfigField struct {
+	Key      string   `json:"key" yaml:"key"`
+	Label    string   `json:"label" yaml:"label"`
+	Type     string   `json:"type" yaml:"type"` // "string" | "int" | "bool" | "enum" | "password"
+	Required bool     `json:"required,omitempty" yaml:"required,omitempty"`
+	Default  string   `json:"default,omitempty" yaml:"default,omitempty"`
+	Options  []string `json:"options,omitempty" yaml:"options,omitempty"`
+	Help     string   `json:"help,omitempty" yaml:"help,omitempty"`
+	EnvVar   string   `json:"env_var,omitempty" yaml:"env_var,omitempty"`
+	Advanced bool     `json:"advanced,omitempty" yaml:"advanced,omitempty"`
+}
+
+// SaveImportRule defines validation and placement rules for uploaded world saves.
+type SaveImportRule struct {
+	RequiredFiles      []string `json:"required_files,omitempty" yaml:"required_files,omitempty"`
+	RequiredExtensions []string `json:"required_extensions,omitempty" yaml:"required_extensions,omitempty"`
+	TargetSubdir       string   `json:"target_subdir" yaml:"target_subdir"`
+	WorldNameConfigKey string   `json:"world_name_config_key,omitempty" yaml:"world_name_config_key,omitempty"`
+}
+
+// ComposeRenderParams provides inputs for rendering a game's compose.yml.tmpl.
+type ComposeRenderParams struct {
+	Instance Instance
+	Ports    []PortAllocation
+	Config   map[string]string
+	Env      map[string]string
+	PUID     int
+	PGID     int
+}
+
+// SaveValidationResult reports whether an uploaded world save satisfies a game's import rules.
+type SaveValidationResult struct {
+	Valid         bool   `json:"valid"`
+	MatchedFile   string `json:"matched_file,omitempty"`
+	DetectedWorld string `json:"detected_world,omitempty"`
+	Reason        string `json:"reason,omitempty"`
+}
+
+// DoctorStatus classifies a single diagnostic check outcome.
+type DoctorStatus string
+
+const (
+	DoctorPass DoctorStatus = "pass"
+	DoctorWarn DoctorStatus = "warn"
+	DoctorFail DoctorStatus = "fail"
+	DoctorSkip DoctorStatus = "skip"
+)
+
+// DoctorCheckResult represents a single check in a DoctorReport.
+type DoctorCheckResult struct {
+	ID         string       `json:"id"`
+	Name       string       `json:"name"`
+	Status     DoctorStatus `json:"status"`
+	Summary    string       `json:"summary"`
+	Suggestion string       `json:"suggestion,omitempty"`
+}
+
+// DoctorReport aggregates all checks from a diagnostic run.
+type DoctorReport struct {
+	HostID      string              `json:"host_id"`
+	Checks      []DoctorCheckResult `json:"checks"`
+	GeneratedAt time.Time           `json:"generated_at"`
+}
+
+// DeployInstanceRequest defines inputs for Service.DeployInstance.
+type DeployInstanceRequest struct {
+	HostID           string            `json:"host_id"`
+	Slug             string            `json:"slug"`
+	GameID           string            `json:"game_id"`
+	DisplayName      string            `json:"display_name"`
+	AutoStart        bool              `json:"auto_start"`
+	RAMReservationMB int64             `json:"ram_reservation_mb,omitempty"`
+	RAMLimitMB       int64             `json:"ram_limit_mb,omitempty"`
+	CPULimit         float64           `json:"cpu_limit,omitempty"`
+	IdleTimeoutMin   int               `json:"idle_timeout_min,omitempty"`
+	Config           map[string]string `json:"config,omitempty"`
+	Env              map[string]string `json:"env,omitempty"`
+	PortOverrides    map[string]int    `json:"port_overrides,omitempty"`
+	StartAfterDeploy bool              `json:"start_after_deploy"`
+}
+
+// StartResult reports start outcome including any evicted idle servers.
+type StartResult struct {
+	Instance       *Instance `json:"instance"`
+	EvictedSlugs   []string  `json:"evicted_slugs,omitempty"`
+	ReclaimedRAMMB int64     `json:"reclaimed_ram_mb,omitempty"`
+}
+
+// InstanceUpdateResult pairs an instance identifier with its UpdateStatus.
+type InstanceUpdateResult struct {
+	InstanceID string       `json:"instance_id"`
+	Slug       string       `json:"slug"`
+	Status     UpdateStatus `json:"status"`
+}
+
+// RAMBreakdownItem describes an active instance occupying RAM.
+type RAMBreakdownItem struct {
+	InstanceID       string `json:"instance_id"`
+	Slug             string `json:"slug"`
+	RAMReservationMB int64  `json:"ram_reservation_mb"`
+	OnlinePlayers    int    `json:"online_players"`
+}

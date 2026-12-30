@@ -1,0 +1,1629 @@
+package core_test
+
+import (
+	"archive/tar"
+	"archive/zip"
+	"bytes"
+	"compress/gzip"
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/Ehan1213/realmkeep/internal/backup"
+	"github.com/Ehan1213/realmkeep/internal/catalog"
+	"github.com/Ehan1213/realmkeep/internal/core"
+	"github.com/Ehan1213/realmkeep/internal/diagnose"
+	"github.com/Ehan1213/realmkeep/internal/profile"
+	"github.com/Ehan1213/realmkeep/internal/store"
+)
+
+// --- Test Doubles ---
+
+type fakeContainer struct {
+	workDir     string
+	composeYAML []byte
+	info        core.ContainerInfo
+	logs        []string
+	failDeploy  bool
+}
+
+type fakeDocker struct {
+	mu          sync.Mutex
+	containers  map[string]*fakeContainer
+	deployErr   error
+	pullErr     error
+	pullDigest  string
+	execResults []*core.ExecResult
+	execCmds    [][]string
+	onStart     func(instanceID string, c *fakeContainer) error
+}
+
+func newFakeDocker() *fakeDocker {
+	return &fakeDocker{
+		containers: make(map[string]*fakeContainer),
+		pullDigest: "sha256:" + strings.Repeat("a", 64),
+	}
+}
+
+func (f *fakeDocker) Deploy(_ context.Context, req core.DeployRequest) (*core.ContainerInfo, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.deployErr != nil {
+		return nil, f.deployErr
+	}
+	if err := os.MkdirAll(req.WorkDir, 0o755); err != nil {
+		return nil, err
+	}
+	if err := os.WriteFile(filepath.Join(req.WorkDir, "compose.yml"), req.ComposeYAML, 0o640); err != nil {
+		return nil, err
+	}
+	c := &fakeContainer{
+		workDir:     req.WorkDir,
+		composeYAML: append([]byte(nil), req.ComposeYAML...),
+		info: core.ContainerInfo{
+			ID:          "ctr-" + req.InstanceID,
+			Name:        "realmkeep-" + req.InstanceID,
+			ImageDigest: f.pullDigest,
+			State:       "created",
+			Health:      "none",
+		},
+	}
+	if existing, ok := f.containers[req.InstanceID]; ok {
+		c.logs = existing.logs
+	}
+	f.containers[req.InstanceID] = c
+	cp := c.info
+	return &cp, nil
+}
+
+func (f *fakeDocker) Start(_ context.Context, instanceID string) error {
+	f.mu.Lock()
+	c, ok := f.containers[instanceID]
+	onStart := f.onStart
+	f.mu.Unlock()
+	if !ok {
+		return core.ErrNotFound
+	}
+	if onStart != nil {
+		f.mu.Lock()
+		err := onStart(instanceID, c)
+		f.mu.Unlock()
+		return err
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	// Default behavior: inspect composeYAML for SIM_CRASH_ON_START or CRASH_MOD
+	composeStr := string(c.composeYAML)
+	if strings.Contains(composeStr, `SIM_CRASH_ON_START: "true"`) {
+		c.info.State = "exited"
+		c.info.ExitCode = 137
+		c.info.OOMKilled = true
+		c.info.Health = "unhealthy"
+		c.logs = append(c.logs, "FATAL: Out of memory: Killed process (exit 137)")
+		return nil
+	}
+	c.info.State = "running"
+	c.info.ExitCode = 0
+	c.info.OOMKilled = false
+	c.info.Health = "healthy"
+	c.info.StartedAt = time.Now().UTC()
+	return nil
+}
+
+func (f *fakeDocker) Stop(_ context.Context, instanceID string, _ time.Duration) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	c, ok := f.containers[instanceID]
+	if !ok {
+		return core.ErrNotFound
+	}
+	c.info.State = "exited"
+	c.info.ExitCode = 0
+	c.info.Health = "none"
+	c.info.FinishedAt = time.Now().UTC()
+	return nil
+}
+
+func (f *fakeDocker) Restart(ctx context.Context, instanceID string, timeout time.Duration) error {
+	if err := f.Stop(ctx, instanceID, timeout); err != nil {
+		return err
+	}
+	return f.Start(ctx, instanceID)
+}
+
+func (f *fakeDocker) Remove(_ context.Context, instanceID string, _ bool) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	delete(f.containers, instanceID)
+	return nil
+}
+
+func (f *fakeDocker) Inspect(_ context.Context, instanceID string) (*core.ContainerInfo, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	c, ok := f.containers[instanceID]
+	if !ok {
+		return nil, core.ErrNotFound
+	}
+	cp := c.info
+	return &cp, nil
+}
+
+func (f *fakeDocker) Stats(_ context.Context, instanceID string) (*core.ContainerStats, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if _, ok := f.containers[instanceID]; !ok {
+		return nil, core.ErrNotFound
+	}
+	return &core.ContainerStats{CPUPercent: 1.5, MemoryUsageMB: 512, MemoryLimitMB: 4096}, nil
+}
+
+func (f *fakeDocker) Logs(_ context.Context, instanceID string, opts core.LogOptions) (io.ReadCloser, error) {
+	f.mu.Lock()
+	c, ok := f.containers[instanceID]
+	if !ok {
+		f.mu.Unlock()
+		return nil, core.ErrNotFound
+	}
+	lines := append([]string(nil), c.logs...)
+	f.mu.Unlock()
+
+	if opts.Tail > 0 && len(lines) > opts.Tail {
+		lines = lines[len(lines)-opts.Tail:]
+	}
+	body := strings.Join(lines, "\n")
+	if body != "" {
+		body += "\n"
+	}
+	return io.NopCloser(strings.NewReader(body)), nil
+}
+
+func (f *fakeDocker) Exec(_ context.Context, instanceID string, cmd []string) (*core.ExecResult, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if _, ok := f.containers[instanceID]; !ok {
+		return nil, core.ErrNotFound
+	}
+	f.execCmds = append(f.execCmds, append([]string(nil), cmd...))
+	if len(f.execResults) > 0 {
+		res := f.execResults[0]
+		f.execResults = f.execResults[1:]
+		return res, nil
+	}
+	return &core.ExecResult{ExitCode: 0, Stdout: "ok"}, nil
+}
+
+func (f *fakeDocker) PullImage(_ context.Context, _ string) (string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.pullErr != nil {
+		return "", f.pullErr
+	}
+	return f.pullDigest, nil
+}
+
+type fakeQuery struct {
+	mu      sync.Mutex
+	players map[string]int
+	err     error
+}
+
+func newFakeQuery() *fakeQuery {
+	return &fakeQuery{players: make(map[string]int)}
+}
+
+func (q *fakeQuery) set(instanceID string, count int) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	q.players[instanceID] = count
+}
+
+func (q *fakeQuery) QueryPlayers(_ context.Context, target core.QueryTarget) (*core.PlayerStatus, error) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if q.err != nil {
+		return nil, q.err
+	}
+	return &core.PlayerStatus{
+		Online:      q.players[target.InstanceID],
+		Max:         20,
+		Source:      "fake",
+		CollectedAt: time.Now().UTC(),
+	}, nil
+}
+
+type fakeUpdateChecker struct {
+	mu      sync.Mutex
+	updates map[string]*core.UpdateStatus
+}
+
+func newFakeUpdateChecker() *fakeUpdateChecker {
+	return &fakeUpdateChecker{updates: make(map[string]*core.UpdateStatus)}
+}
+
+func (u *fakeUpdateChecker) CheckUpdate(_ context.Context, target core.UpdateTarget) (*core.UpdateStatus, error) {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	if st, ok := u.updates[target.InstanceID]; ok {
+		cp := *st
+		return &cp, nil
+	}
+	return &core.UpdateStatus{
+		CurrentVersion:  target.CurrentVersion,
+		LatestVersion:   target.CurrentVersion,
+		UpdateAvailable: false,
+		CheckedAt:       time.Now().UTC(),
+	}, nil
+}
+
+type fakeNotifier struct {
+	name   string
+	mu     sync.Mutex
+	events []core.NotificationEvent
+}
+
+func (n *fakeNotifier) Name() string { return n.name }
+
+func (n *fakeNotifier) Send(_ context.Context, ev core.NotificationEvent) error {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	n.events = append(n.events, ev)
+	return nil
+}
+
+func (n *fakeNotifier) list() []core.NotificationEvent {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return append([]core.NotificationEvent(nil), n.events...)
+}
+
+type fakeLogIngestor struct {
+	mu    sync.Mutex
+	lines map[string][]string
+}
+
+func (l *fakeLogIngestor) IngestLine(instanceID, line string) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.lines == nil {
+		l.lines = make(map[string][]string)
+	}
+	l.lines[instanceID] = append(l.lines[instanceID], line)
+}
+
+type fakePlayerOverride struct {
+	mu     sync.Mutex
+	counts map[string]int
+}
+
+func (p *fakePlayerOverride) SetManualCount(instanceID string, count int) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.counts == nil {
+		p.counts = make(map[string]int)
+	}
+	p.counts[instanceID] = count
+}
+
+func (p *fakePlayerOverride) ClearManualCount(instanceID string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	delete(p.counts, instanceID)
+}
+
+type fakeDoctor struct {
+	report *core.DoctorReport
+}
+
+func (d *fakeDoctor) Run(_ context.Context, hostID string) (*core.DoctorReport, error) {
+	if d.report != nil {
+		return d.report, nil
+	}
+	return &core.DoctorReport{
+		HostID: hostID,
+		Checks: []core.DoctorCheckResult{{ID: "firewall", Status: core.DoctorPass, Summary: "ok"}},
+	}, nil
+}
+
+type fakeAnsible struct{}
+
+func (a *fakeAnsible) Run(_ context.Context, _ core.ProvisionRequest, _ io.Writer) (*core.ProvisionResult, error) {
+	return &core.ProvisionResult{Succeeded: true, Changed: 2}, nil
+}
+func (a *fakeAnsible) CleanupKeys(_ context.Context) error { return nil }
+
+// --- Test Harness Helper ---
+
+type testEnv struct {
+	ctx        context.Context
+	tmpDir     string
+	store      *store.SQLiteStore
+	catalog    *catalog.Registry
+	docker     *fakeDocker
+	query      *fakeQuery
+	updates    *fakeUpdateChecker
+	notifier   *fakeNotifier
+	backupDest *backup.LocalDestination
+	ingestor   *fakeLogIngestor
+	override   *fakePlayerOverride
+	svc        *core.Service
+	chownCalls []string
+	diskMu     sync.Mutex
+	diskTotal  uint64
+	diskFree   uint64
+	nowMu      sync.Mutex
+	nowTime    time.Time
+}
+
+func setupTestEnv(t *testing.T, hostRAMMB int64) *testEnv {
+	t.Helper()
+	ctx := context.Background()
+	tmpDir := t.TempDir()
+
+	st, err := store.Open(ctx, ":memory:")
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	reg, err := catalog.NewRegistry()
+	if err != nil {
+		t.Fatalf("new catalog: %v", err)
+	}
+
+	fd := newFakeDocker()
+	fq := newFakeQuery()
+	fu := newFakeUpdateChecker()
+	fn := &fakeNotifier{name: "discord"}
+	fi := &fakeLogIngestor{}
+	fo := &fakePlayerOverride{}
+
+	env := &testEnv{
+		ctx:       ctx,
+		tmpDir:    tmpDir,
+		store:     st,
+		catalog:   reg,
+		docker:    fd,
+		query:     fq,
+		updates:   fu,
+		notifier:  fn,
+		ingestor:  fi,
+		override:  fo,
+		diskTotal: 100 << 30, // 100 GiB
+		diskFree:  60 << 30,  // 60 GiB (40% used)
+		nowTime:   time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC),
+	}
+
+	bkpDir := filepath.Join(tmpDir, "backups")
+	bkp := &backup.LocalDestination{
+		BaseDir: bkpDir,
+		DiskSpaceFunc: func(_ string) (uint64, uint64, error) {
+			env.diskMu.Lock()
+			defer env.diskMu.Unlock()
+			return env.diskTotal, env.diskFree, nil
+		},
+		ChownFunc: func(_ string, _, _ int) error { return nil },
+	}
+	env.backupDest = bkp
+
+	var chownMu sync.Mutex
+	svc, err := core.NewService(core.Dependencies{
+		Store: st,
+		Profiler: &profile.FixtureProfiler{
+			ProfileData: core.HostProfile{
+				Hostname:   "test-host",
+				OSVersion:  "Ubuntu 24.04",
+				CPUModel:   "Test CPU",
+				CPUCores:   8,
+				RAMTotalMB: hostRAMMB,
+			},
+		},
+		Docker:         fd,
+		Ansible:        &fakeAnsible{},
+		Query:          fq,
+		UpdateChecker:  fu,
+		BackupDest:     bkp,
+		Notifiers:      []core.Notifier{fn},
+		Catalog:        reg,
+		Translator:     diagnose.NewTranslator(),
+		Doctor:         &fakeDoctor{},
+		LogIngestor:    fi,
+		PlayerOverride: fo,
+		DiskFreeFunc: func(_ string) (uint64, uint64, error) {
+			env.diskMu.Lock()
+			defer env.diskMu.Unlock()
+			return env.diskTotal, env.diskFree, nil
+		},
+		ChownFunc: func(p string, uid, gid int) error {
+			if uid != 1000 || gid != 1000 {
+				t.Errorf("unexpected chown uid/gid %d:%d on %s", uid, gid, p)
+			}
+			chownMu.Lock()
+			env.chownCalls = append(env.chownCalls, p)
+			chownMu.Unlock()
+			return nil
+		},
+		StartupTimeout:  500 * time.Millisecond,
+		HealthPollEvery: 5 * time.Millisecond,
+		IdlePollEvery:   15 * time.Millisecond,
+		UpdatePollEvery: 20 * time.Millisecond,
+		NowFunc: func() time.Time {
+			env.nowMu.Lock()
+			defer env.nowMu.Unlock()
+			return env.nowTime
+		},
+	})
+	if err != nil {
+		t.Fatalf("new service: %v", err)
+	}
+	env.svc = svc
+
+	dataPath := filepath.Join(tmpDir, "games")
+	err = svc.RegisterHost(ctx, core.Actor{Type: core.ActorCLI, ID: "admin"}, &core.Host{
+		ID:         "local",
+		Name:       "local",
+		Hostname:   "test-host",
+		RAMTotalMB: hostRAMMB,
+		DataPath:   dataPath,
+		BackupPath: bkpDir,
+		IsLocal:    true,
+	})
+	if err != nil {
+		t.Fatalf("register host: %v", err)
+	}
+
+	return env
+}
+
+// --- Tests ---
+
+func TestDeployInstance_PortsOwnershipAndFailureCleanup(t *testing.T) {
+	env := setupTestEnv(t, 16384)
+	actor := core.Actor{Type: core.ActorWeb, ID: "alice"}
+
+	// 1. Minecraft deploy: internal RCON port MUST bind 127.0.0.1, ChownFunc called with 1000:1000.
+	mc, mcPorts, err := env.svc.DeployInstance(env.ctx, actor, core.DeployInstanceRequest{
+		HostID:      "local",
+		Slug:        "mc-main",
+		GameID:      "minecraft",
+		DisplayName: "MC Main",
+		Config:      map[string]string{"EULA": "TRUE"},
+	})
+	if err != nil {
+		t.Fatalf("deploy minecraft: %v", err)
+	}
+	if len(mcPorts) != 2 {
+		t.Fatalf("expected 2 minecraft ports, got %d", len(mcPorts))
+	}
+	for _, p := range mcPorts {
+		if p.Purpose == "rcon" && p.BindAddr != "127.0.0.1" {
+			t.Fatalf("expected rcon bind_addr 127.0.0.1, got %q", p.BindAddr)
+		}
+		if p.Purpose == "game" && p.BindAddr != "0.0.0.0" {
+			t.Fatalf("expected game bind_addr 0.0.0.0, got %q", p.BindAddr)
+		}
+	}
+	if len(env.chownCalls) == 0 {
+		t.Fatalf("expected ChownFunc to be invoked for data dir")
+	}
+
+	// 2. Collision rejection when deploying second Minecraft without port overrides.
+	_, _, err = env.svc.DeployInstance(env.ctx, actor, core.DeployInstanceRequest{
+		HostID: "local",
+		Slug:   "mc-conflict",
+		GameID: "minecraft",
+		Config: map[string]string{"EULA": "TRUE"},
+	})
+	if !errors.Is(err, core.ErrConflict) {
+		t.Fatalf("expected ErrConflict on duplicate default ports, got %v", err)
+	}
+
+	// 3. Auto-pick unused ports when PortOverrides[purpose] == 0.
+	mc2, mc2Ports, err := env.svc.DeployInstance(env.ctx, actor, core.DeployInstanceRequest{
+		HostID:        "local",
+		Slug:          "mc-auto",
+		GameID:        "minecraft",
+		Config:        map[string]string{"EULA": "TRUE"},
+		PortOverrides: map[string]int{"game": 0, "rcon": 0},
+	})
+	if err != nil {
+		t.Fatalf("deploy minecraft with auto port pick: %v", err)
+	}
+	for _, p := range mc2Ports {
+		if p.Purpose == "game" && p.HostPort == 25565 {
+			t.Fatalf("expected auto-picked game port != 25565, got %d", p.HostPort)
+		}
+		if p.Purpose == "rcon" && (p.HostPort == 25575 || p.BindAddr != "127.0.0.1") {
+			t.Fatalf("expected auto-picked rcon port != 25575 on 127.0.0.1, got %+v", p)
+		}
+	}
+	_ = mc2
+
+	// 4. Dragonwilds exact_port_match enforcement & required OWNER_ID validation.
+	_, _, err = env.svc.DeployInstance(env.ctx, actor, core.DeployInstanceRequest{
+		HostID: "local",
+		Slug:   "dw-no-owner",
+		GameID: "dragonwilds",
+	})
+	if !errors.Is(err, core.ErrInvalidInput) {
+		t.Fatalf("expected ErrInvalidInput for missing OWNER_ID, got %v", err)
+	}
+
+	_, _, err = env.svc.DeployInstance(env.ctx, actor, core.DeployInstanceRequest{
+		HostID:        "local",
+		Slug:          "dw-bad-port",
+		GameID:        "dragonwilds",
+		Config:        map[string]string{"OWNER_ID": "76561198000000000"},
+		PortOverrides: map[string]int{"game": 7778},
+	})
+	if !errors.Is(err, core.ErrInvalidInput) {
+		t.Fatalf("expected ErrInvalidInput for non-exact dragonwilds port override, got %v", err)
+	}
+
+	dw, dwPorts, err := env.svc.DeployInstance(env.ctx, actor, core.DeployInstanceRequest{
+		HostID: "local",
+		Slug:   "dw-ok",
+		GameID: "dragonwilds",
+		Config: map[string]string{"OWNER_ID": "76561198000000000"},
+	})
+	if err != nil {
+		t.Fatalf("deploy dragonwilds: %v", err)
+	}
+	for _, p := range dwPorts {
+		if !p.ExactPortMatch || p.HostPort != p.ContainerPort {
+			t.Fatalf("expected exact port match for dragonwilds, got %+v", p)
+		}
+	}
+	_ = dw
+
+	// 5. Failed Docker.Deploy MUST clean up partial SQLite instances & port_allocations rows!
+	env.docker.deployErr = errors.New("simulated compose failure")
+	_, _, err = env.svc.DeployInstance(env.ctx, actor, core.DeployInstanceRequest{
+		HostID:        "local",
+		Slug:          "mc-fail-deploy",
+		GameID:        "minecraft",
+		Config:        map[string]string{"EULA": "TRUE"},
+		PortOverrides: map[string]int{"game": 25570, "rcon": 25580},
+	})
+	if err == nil {
+		t.Fatalf("expected deploy failure")
+	}
+	env.docker.deployErr = nil
+
+	if _, getErr := env.store.GetInstanceBySlug(env.ctx, "local", "mc-fail-deploy"); !errors.Is(getErr, core.ErrNotFound) {
+		t.Fatalf("expected failed deploy instance row to be cleaned up, got %v", getErr)
+	}
+	ports, err := env.store.ListPorts(env.ctx, "local")
+	if err != nil {
+		t.Fatalf("list ports: %v", err)
+	}
+	for _, p := range ports {
+		if p.HostPort == 25570 || p.HostPort == 25580 {
+			t.Fatalf("expected failed deploy port %d to be cleaned up", p.HostPort)
+		}
+	}
+	_ = mc
+}
+
+func TestStartInstance_RAMEvictionAndInsufficientError(t *testing.T) {
+	// 8192 MB host -> 1536 MB OS reserve -> 6656 MB usable RAM.
+	env := setupTestEnv(t, 8192)
+	actor := core.Actor{Type: core.ActorDiscord, ID: "discord-user"}
+
+	instA, _, err := env.svc.DeployInstance(env.ctx, actor, core.DeployInstanceRequest{
+		HostID:           "local",
+		Slug:             "srv-a",
+		GameID:           "dummy",
+		RAMReservationMB: 4096,
+		RAMLimitMB:       4096,
+		PortOverrides:    map[string]int{"rest": 18212},
+	})
+	if err != nil {
+		t.Fatalf("deploy srv-a: %v", err)
+	}
+	instB, _, err := env.svc.DeployInstance(env.ctx, actor, core.DeployInstanceRequest{
+		HostID:           "local",
+		Slug:             "srv-b",
+		GameID:           "dummy",
+		RAMReservationMB: 4096,
+		RAMLimitMB:       4096,
+		PortOverrides:    map[string]int{"rest": 18213},
+	})
+	if err != nil {
+		t.Fatalf("deploy srv-b: %v", err)
+	}
+
+	// Start A cleanly.
+	resA, err := env.svc.StartInstance(env.ctx, actor, instA.ID)
+	if err != nil {
+		t.Fatalf("start srv-a: %v", err)
+	}
+	if resA.Instance.Status != core.StatusRunning {
+		t.Fatalf("expected srv-a running, got %s", resA.Instance.Status)
+	}
+
+	// With 0 players on A, starting B (4096 MB) requires 8192 > 6656 usable -> evicts A!
+	env.query.set(instA.ID, 0)
+	resB, err := env.svc.StartInstance(env.ctx, actor, instB.ID)
+	if err != nil {
+		t.Fatalf("start srv-b with eviction: %v", err)
+	}
+	if len(resB.EvictedSlugs) != 1 || resB.EvictedSlugs[0] != "srv-a" {
+		t.Fatalf("expected srv-a evicted, got %v", resB.EvictedSlugs)
+	}
+	if resB.ReclaimedRAMMB != 4096 {
+		t.Fatalf("expected 4096 MB reclaimed, got %d", resB.ReclaimedRAMMB)
+	}
+	freshA, _ := env.store.GetInstance(env.ctx, instA.ID)
+	if freshA.Status != core.StatusStopped {
+		t.Fatalf("expected evicted srv-a to be stopped, got %s", freshA.Status)
+	}
+
+	// Now put 2 active players on B and try to start A -> MUST return RAMInsufficientError!
+	env.query.set(instB.ID, 2)
+	_, err = env.svc.StartInstance(env.ctx, actor, instA.ID)
+	if !errors.Is(err, core.ErrInsufficientRAM) {
+		t.Fatalf("expected ErrInsufficientRAM when active players block eviction, got %v", err)
+	}
+	var ramErr *core.RAMInsufficientError
+	if !errors.As(err, &ramErr) {
+		t.Fatalf("expected *core.RAMInsufficientError, got %T", err)
+	}
+	if len(ramErr.Active) != 1 || ramErr.Active[0].Slug != "srv-b" || ramErr.Active[0].OnlinePlayers != 2 {
+		t.Fatalf("unexpected RAMInsufficientError breakdown: %+v", ramErr)
+	}
+
+	// Verify instance.evict audit entry exists.
+	audits, err := env.svc.ListAudit(env.ctx, 50)
+	if err != nil {
+		t.Fatalf("list audit: %v", err)
+	}
+	foundEvict := false
+	for _, a := range audits {
+		if a.Action == "instance.evict" && a.InstanceID == instA.ID && a.Status == "ok" {
+			foundEvict = true
+		}
+	}
+	if !foundEvict {
+		t.Fatalf("expected instance.evict audit entry")
+	}
+}
+
+func TestStartInstance_ConcurrentSerializationNoOvercommit(t *testing.T) {
+	// 8192 MB host -> 6656 MB usable RAM.
+	// Two 4096 MB instances with active players cannot both run simultaneously (8192 > 6656).
+	env := setupTestEnv(t, 8192)
+	actor := core.Actor{Type: core.ActorWeb, ID: "admin"}
+
+	i1, _, err := env.svc.DeployInstance(env.ctx, actor, core.DeployInstanceRequest{
+		HostID:           "local",
+		Slug:             "conc-1",
+		GameID:           "dummy",
+		RAMReservationMB: 4096,
+		PortOverrides:    map[string]int{"rest": 18231},
+	})
+	if err != nil {
+		t.Fatalf("deploy conc-1: %v", err)
+	}
+	i2, _, err := env.svc.DeployInstance(env.ctx, actor, core.DeployInstanceRequest{
+		HostID:           "local",
+		Slug:             "conc-2",
+		GameID:           "dummy",
+		RAMReservationMB: 4096,
+		PortOverrides:    map[string]int{"rest": 18232},
+	})
+	if err != nil {
+		t.Fatalf("deploy conc-2: %v", err)
+	}
+	// Mark both as having 1 player so neither is evictable once running.
+	env.query.set(i1.ID, 1)
+	env.query.set(i2.ID, 1)
+
+	var wg sync.WaitGroup
+	errs := make(chan error, 2)
+	for _, id := range []string{i1.ID, i2.ID} {
+		wg.Add(1)
+		go func(instID string) {
+			defer wg.Done()
+			_, startErr := env.svc.StartInstance(env.ctx, actor, instID)
+			errs <- startErr
+		}(id)
+	}
+	wg.Wait()
+	close(errs)
+
+	var successes, ramFailures int
+	for e := range errs {
+		if e == nil {
+			successes++
+		} else if errors.Is(e, core.ErrInsufficientRAM) {
+			ramFailures++
+		} else {
+			t.Fatalf("unexpected concurrent start error: %v", e)
+		}
+	}
+	if successes != 1 || ramFailures != 1 {
+		t.Fatalf("expected exactly 1 success and 1 ErrInsufficientRAM, got successes=%d ramFailures=%d", successes, ramFailures)
+	}
+}
+
+func TestStopInstance_RefusesPlayersOnlineAndForcesWhenRequested(t *testing.T) {
+	env := setupTestEnv(t, 16384)
+	actor := core.Actor{Type: core.ActorDiscord, ID: "player1"}
+
+	inst, _, err := env.svc.DeployInstance(env.ctx, actor, core.DeployInstanceRequest{
+		HostID:           "local",
+		Slug:             "mc-play",
+		GameID:           "dummy",
+		StartAfterDeploy: true,
+	})
+	if err != nil {
+		t.Fatalf("deploy+start: %v", err)
+	}
+
+	env.query.set(inst.ID, 3)
+	err = env.svc.StopInstance(env.ctx, actor, inst.ID, false)
+	if !errors.Is(err, core.ErrPlayersOnline) {
+		t.Fatalf("expected ErrPlayersOnline when stopping without force, got %v", err)
+	}
+
+	// Audit log should record denied stop.
+	audits, _ := env.svc.ListAudit(env.ctx, 20)
+	foundDenied := false
+	for _, a := range audits {
+		if a.Action == "instance.stop" && a.Status == "denied" && a.InstanceID == inst.ID {
+			foundDenied = true
+		}
+	}
+	if !foundDenied {
+		t.Fatalf("expected denied stop audit entry")
+	}
+
+	// Force stop succeeds and creates pre-stop backup.
+	if err := env.svc.StopInstance(env.ctx, core.Actor{Type: core.ActorWeb, ID: "admin"}, inst.ID, true); err != nil {
+		t.Fatalf("force stop: %v", err)
+	}
+	fresh, _ := env.store.GetInstance(env.ctx, inst.ID)
+	if fresh.Status != core.StatusStopped {
+		t.Fatalf("expected stopped status, got %s", fresh.Status)
+	}
+	backups, _ := env.svc.ListBackups(env.ctx, inst.ID)
+	if len(backups) == 0 || backups[0].Kind != core.BackupKindPreStop {
+		t.Fatalf("expected pre-stop backup created, got %+v", backups)
+	}
+}
+
+func TestAutoRollback_CrashExit137AndMaxOneRetryCap(t *testing.T) {
+	env := setupTestEnv(t, 16384)
+	actor := core.Actor{Type: core.ActorWeb, ID: "admin"}
+
+	inst, _, err := env.svc.DeployInstance(env.ctx, actor, core.DeployInstanceRequest{
+		HostID:           "local",
+		Slug:             "rb-test",
+		GameID:           "dummy",
+		Config:           map[string]string{"SIM_SERVER_NAME": "healthy-world", "SIM_CRASH_ON_START": "false"},
+		StartAfterDeploy: true,
+	})
+	if err != nil {
+		t.Fatalf("deploy+start: %v", err)
+	}
+
+	// Seed a world file in DataDir before bad update.
+	worldFile := filepath.Join(inst.DataDir, "world", "level.dat")
+	if err := os.MkdirAll(filepath.Dir(worldFile), 0o755); err != nil {
+		t.Fatalf("mkdir world: %v", err)
+	}
+	if err := os.WriteFile(worldFile, []byte("GOOD_WORLD_DATA"), 0o644); err != nil {
+		t.Fatalf("write level.dat: %v", err)
+	}
+
+	// 1. Trigger a bad config causing exit 137 / OOMKilled.
+	rbInst, err := env.svc.UpdateInstanceConfig(env.ctx, actor, inst.ID, map[string]string{
+		"SIM_SERVER_NAME":    "bad-world",
+		"SIM_CRASH_ON_START": "true",
+	}, nil)
+	if err == nil {
+		t.Fatalf("expected error from failed config update that triggered rollback")
+	}
+	if rbInst.Status != core.StatusRunning {
+		t.Fatalf("expected rolled-back instance to be running, got %s", rbInst.Status)
+	}
+	if rbInst.RollbackAttempts != 1 {
+		t.Fatalf("expected RollbackAttempts == 1, got %d", rbInst.RollbackAttempts)
+	}
+	if !strings.Contains(rbInst.ConfigJSON, "healthy-world") {
+		t.Fatalf("expected restored ConfigJSON to contain healthy-world, got %s", rbInst.ConfigJSON)
+	}
+	if !strings.Contains(rbInst.LastDiagnosisJSON, "OOM_KILLED") {
+		t.Fatalf("expected OOM_KILLED diagnosis, got %s", rbInst.LastDiagnosisJSON)
+	}
+	rawWorld, err := os.ReadFile(worldFile)
+	if err != nil || string(rawWorld) != "GOOD_WORLD_DATA" {
+		t.Fatalf("expected world file restored, got %q err=%v", string(rawWorld), err)
+	}
+
+	events := env.notifier.list()
+	if len(events) != 1 || events[0].Type != "rollback_alert" || events[0].Severity != core.SeverityCritical || events[0].Diagnosis == nil {
+		t.Fatalf("expected 1 critical rollback_alert notification with diagnosis, got %+v", events)
+	}
+
+	// 2. Second consecutive crash MUST hit max-1-retry cap and stop at StatusCrashed without looping.
+	crashedInst, err := env.svc.UpdateInstanceConfig(env.ctx, actor, inst.ID, map[string]string{
+		"SIM_SERVER_NAME":    "bad-world-2",
+		"SIM_CRASH_ON_START": "true",
+	}, nil)
+	if err == nil {
+		t.Fatalf("expected error on second consecutive crash")
+	}
+	if crashedInst.Status != core.StatusCrashed {
+		t.Fatalf("expected StatusCrashed after max rollback cap, got %s", crashedInst.Status)
+	}
+	if crashedInst.RollbackAttempts != 1 {
+		t.Fatalf("expected RollbackAttempts to remain capped at 1, got %d", crashedInst.RollbackAttempts)
+	}
+
+	// 3. Explicit manual healthy start resets RollbackAttempts to 0.
+	// Fix config manually in store or via compose before normal StartInstance.
+	crashedInst.ConfigJSON = `{"SIM_SERVER_NAME":"healthy-world","SIM_CRASH_ON_START":"false"}`
+	if err := env.store.UpdateInstance(env.ctx, crashedInst); err != nil {
+		t.Fatalf("update crashed config: %v", err)
+	}
+	ports, _ := env.store.ListInstancePorts(env.ctx, crashedInst.ID)
+	composeYAML, err := env.catalog.RenderCompose(crashedInst.GameID, core.ComposeRenderParams{
+		Instance: *crashedInst,
+		Ports:    ports,
+		Config:   map[string]string{"SIM_SERVER_NAME": "healthy-world", "SIM_CRASH_ON_START": "false"},
+		PUID:     1000,
+		PGID:     1000,
+	})
+	if err != nil {
+		t.Fatalf("render compose: %v", err)
+	}
+	_, _ = env.docker.Deploy(env.ctx, core.DeployRequest{
+		InstanceID:  crashedInst.ID,
+		WorkDir:     filepath.Dir(crashedInst.DataDir),
+		ComposeYAML: composeYAML,
+	})
+	startRes, err := env.svc.StartInstance(env.ctx, actor, crashedInst.ID)
+	if err != nil {
+		t.Fatalf("manual recovery start: %v", err)
+	}
+	if startRes.Instance.RollbackAttempts != 0 {
+		t.Fatalf("expected explicit healthy start to reset RollbackAttempts to 0, got %d", startRes.Instance.RollbackAttempts)
+	}
+}
+
+func TestUploadModAndImportWorld_ValidationAndRollback(t *testing.T) {
+	env := setupTestEnv(t, 16384)
+	actor := core.Actor{Type: core.ActorWeb, ID: "admin"}
+
+	mc, _, err := env.svc.DeployInstance(env.ctx, actor, core.DeployInstanceRequest{
+		HostID:           "local",
+		Slug:             "mc-mod",
+		GameID:           "minecraft",
+		Config:           map[string]string{"EULA": "TRUE"},
+		StartAfterDeploy: true,
+	})
+	if err != nil {
+		t.Fatalf("deploy mc: %v", err)
+	}
+
+	// UploadMod valid file
+	if _, err := env.svc.UploadMod(env.ctx, actor, mc.ID, "fabric-api.jar", strings.NewReader("JARBYTES")); err != nil {
+		t.Fatalf("upload mod: %v", err)
+	}
+	modPath := filepath.Join(mc.DataDir, "mods", "fabric-api.jar")
+	if _, err := os.Stat(modPath); err != nil {
+		t.Fatalf("expected uploaded mod at %s: %v", modPath, err)
+	}
+
+	// UploadMod rollback removes newly uploaded bad mod when container crashes on restart!
+	env.docker.onStart = func(_ string, c *fakeContainer) error {
+		if _, err := os.Stat(filepath.Join(mc.DataDir, "mods", "crash-mod.jar")); err == nil {
+			c.info.State = "exited"
+			c.info.ExitCode = 1
+			c.info.Health = "unhealthy"
+			c.logs = append(c.logs, "UnsupportedClassVersionError: bad java version")
+			return nil
+		}
+		c.info.State = "running"
+		c.info.ExitCode = 0
+		c.info.Health = "healthy"
+		return nil
+	}
+	rbModInst, err := env.svc.UploadMod(env.ctx, actor, mc.ID, "crash-mod.jar", strings.NewReader("BADJAR"))
+	if err == nil {
+		t.Fatalf("expected UploadMod to trigger rollback on startup crash")
+	}
+	if rbModInst.Status != core.StatusRunning || rbModInst.RollbackAttempts != 1 {
+		t.Fatalf("expected rolled back running state, got status=%s attempts=%d", rbModInst.Status, rbModInst.RollbackAttempts)
+	}
+	if _, err := os.Stat(filepath.Join(mc.DataDir, "mods", "crash-mod.jar")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected crash-mod.jar to be removed on rollback, got err=%v", err)
+	}
+	if _, err := os.Stat(modPath); err != nil {
+		t.Fatalf("expected prior fabric-api.jar preserved after rollback, got %v", err)
+	}
+	env.docker.onStart = nil
+
+	// Reset rollback attempts via StartInstance
+	_, err = env.svc.StartInstance(env.ctx, actor, mc.ID)
+	if err != nil {
+		t.Fatalf("reset start: %v", err)
+	}
+
+	// ImportWorld rejects zip-slip archive
+	zipSlipBuf := buildZipBytes(t, map[string]string{
+		"../../etc/passwd": "nope",
+		"level.dat":        "ok",
+	})
+	if _, _, err := env.svc.ImportWorld(env.ctx, actor, mc.ID, "evil.zip", bytes.NewReader(zipSlipBuf)); !errors.Is(err, core.ErrInvalidInput) {
+		t.Fatalf("expected zip-slip archive rejection, got %v", err)
+	}
+
+	// ImportWorld rejects archive missing level.dat
+	missingLevelZip := buildZipBytes(t, map[string]string{
+		"readme.txt": "hello",
+	})
+	if _, valRes, err := env.svc.ImportWorld(env.ctx, actor, mc.ID, "invalid.zip", bytes.NewReader(missingLevelZip)); !errors.Is(err, core.ErrInvalidInput) || valRes == nil || valRes.Valid {
+		t.Fatalf("expected invalid world archive rejection, got valRes=%+v err=%v", valRes, err)
+	}
+
+	// ImportWorld accepts valid .tar.gz with world folder + level.dat and updates LEVEL config key
+	validTarGz := buildTarGzBytes(t, map[string]string{
+		"my-realm/level.dat": "LEVEL_DATA",
+	})
+	importedInst, valRes, err := env.svc.ImportWorld(env.ctx, actor, mc.ID, "world.tar.gz", bytes.NewReader(validTarGz))
+	if err != nil {
+		t.Fatalf("import valid tar.gz world: %v", err)
+	}
+	if !valRes.Valid || valRes.DetectedWorld != "my-realm" {
+		t.Fatalf("expected detected world my-realm, got %+v", valRes)
+	}
+	if !strings.Contains(importedInst.ConfigJSON, `"LEVEL":"my-realm"`) {
+		t.Fatalf("expected LEVEL config updated to my-realm, got %s", importedInst.ConfigJSON)
+	}
+	if _, err := os.Stat(filepath.Join(mc.DataDir, "world", "my-realm", "level.dat")); err != nil {
+		t.Fatalf("expected extracted level.dat: %v", err)
+	}
+
+	// ImportWorld accepts valid .tar.zst via BackupDest.Restore delegation
+	zstSrcDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(zstSrcDir, "level.dat"), []byte("ZST_LEVEL"), 0o644); err != nil {
+		t.Fatalf("write zst level.dat: %v", err)
+	}
+	zstArt, err := env.backupDest.Save(env.ctx, core.BackupSaveRequest{
+		HostID:     "local",
+		InstanceID: "zst-stage",
+		Kind:       core.BackupKindManual,
+		SourceDir:  zstSrcDir,
+	})
+	if err != nil {
+		t.Fatalf("create .tar.zst fixture: %v", err)
+	}
+	zstFile, err := os.Open(zstArt.Path)
+	if err != nil {
+		t.Fatalf("open .tar.zst fixture: %v", err)
+	}
+	defer zstFile.Close()
+	if _, valZst, err := env.svc.ImportWorld(env.ctx, actor, mc.ID, "world.tar.zst", zstFile); err != nil || !valZst.Valid {
+		t.Fatalf("import valid .tar.zst world: val=%+v err=%v", valZst, err)
+	}
+}
+
+func TestWatchers_IdleAutoStop_UpdateApplyWhenEmpty_DiskWarning(t *testing.T) {
+	env := setupTestEnv(t, 16384)
+	actor := core.Actor{Type: core.ActorCLI, ID: "admin"}
+
+	inst, _, err := env.svc.DeployInstance(env.ctx, actor, core.DeployInstanceRequest{
+		HostID:           "local",
+		Slug:             "idle-srv",
+		GameID:           "dummy",
+		IdleTimeoutMin:   5,
+		StartAfterDeploy: true,
+	})
+	if err != nil {
+		t.Fatalf("deploy+start: %v", err)
+	}
+
+	// Players online -> idle timer must not stop instance.
+	env.query.set(inst.ID, 1)
+
+	// Deploy upd-srv before checking updates so CurrentVersion="100" is persisted cleanly.
+	updInst, _, err := env.svc.DeployInstance(env.ctx, actor, core.DeployInstanceRequest{
+		HostID:           "local",
+		Slug:             "upd-srv",
+		GameID:           "dummy",
+		PortOverrides:    map[string]int{"rest": 18215},
+		StartAfterDeploy: true,
+	})
+	if err != nil {
+		t.Fatalf("deploy upd-srv: %v", err)
+	}
+	updInst.CurrentVersion = "100"
+	updInst.ApplyUpdateWhenEmpty = true
+	if err := env.store.UpdateInstance(env.ctx, updInst); err != nil {
+		t.Fatalf("enable apply_update_when_empty: %v", err)
+	}
+	env.query.set(updInst.ID, 1)
+
+	watchCtx, cancel := context.WithCancel(env.ctx)
+	defer cancel()
+	env.svc.StartWatchers(watchCtx)
+
+	// Advance clock while player online -> should stay running.
+	time.Sleep(40 * time.Millisecond)
+	env.nowMu.Lock()
+	env.nowTime = env.nowTime.Add(10 * time.Minute)
+	env.nowMu.Unlock()
+	time.Sleep(40 * time.Millisecond)
+	fresh, _ := env.store.GetInstance(env.ctx, inst.ID)
+	if fresh.Status != core.StatusRunning {
+		t.Fatalf("expected server with online player to remain running, got %s", fresh.Status)
+	}
+
+	// Player leaves -> idleSince recorded, then advance clock past 5 minutes -> stops!
+	env.query.set(inst.ID, 0)
+	time.Sleep(40 * time.Millisecond) // allow idleSince to be recorded at current nowTime
+	env.nowMu.Lock()
+	env.nowTime = env.nowTime.Add(6 * time.Minute)
+	env.nowMu.Unlock()
+
+	waitUntil(t, 2*time.Second, func() bool {
+		cur, err := env.store.GetInstance(env.ctx, inst.ID)
+		return err == nil && cur.Status == core.StatusStopped
+	}, "idle auto-stop watcher did not stop idle instance")
+
+	// Trigger update availability while 1 player is online on upd-srv -> update waits until 0 players!
+	env.updates.mu.Lock()
+	env.updates.updates[updInst.ID] = &core.UpdateStatus{
+		CurrentVersion:  "100",
+		LatestVersion:   "200",
+		UpdateAvailable: true,
+		CheckedAt:       time.Now().UTC(),
+	}
+	env.updates.mu.Unlock()
+
+	waitUntil(t, 2*time.Second, func() bool {
+		cur, err := env.store.GetInstance(env.ctx, updInst.ID)
+		return err == nil && cur.UpdateAvailable && cur.AvailableVersion == "200"
+	}, "update checker did not mark UpdateAvailable")
+
+	// Still 1 player online -> CurrentVersion must remain 100.
+	time.Sleep(50 * time.Millisecond)
+	curUpd, _ := env.store.GetInstance(env.ctx, updInst.ID)
+	if curUpd.CurrentVersion != "100" {
+		t.Fatalf("expected update not applied while players online, got version %q", curUpd.CurrentVersion)
+	}
+
+	// Player leaves -> update applied automatically!
+	env.query.set(updInst.ID, 0)
+	waitUntil(t, 2*time.Second, func() bool {
+		cur, err := env.store.GetInstance(env.ctx, updInst.ID)
+		return err == nil && !cur.UpdateAvailable && cur.CurrentVersion == "200"
+	}, "apply_update_when_empty did not apply update when 0 players online")
+
+	// Disk headroom >= 85% triggers disk_warning notification.
+	env.diskMu.Lock()
+	env.diskTotal = 1000
+	env.diskFree = 100 // 90% used >= 85%
+	env.diskMu.Unlock()
+	waitUntil(t, 2*time.Second, func() bool {
+		for _, ev := range env.notifier.list() {
+			if ev.Type == "disk_warning" && ev.Severity == core.SeverityWarning {
+				return true
+			}
+		}
+		return false
+	}, "disk headroom watcher did not emit disk_warning at 90% usage")
+}
+
+func TestReconcileAutoStart_And_AdditionalServiceMethods(t *testing.T) {
+	// 8192 MB -> 6656 MB usable. First auto-start uses 4096 MB; second wants 4096 MB (exceeds remaining 2560 MB -> skipped);
+	// third wants 1024 MB (fits -> started!).
+	env := setupTestEnv(t, 8192)
+	actor := core.Actor{Type: core.ActorCLI, ID: "admin"}
+
+	i1, _, err := env.svc.DeployInstance(env.ctx, actor, core.DeployInstanceRequest{
+		HostID:           "local",
+		Slug:             "auto-1",
+		GameID:           "dummy",
+		AutoStart:        true,
+		RAMReservationMB: 4096,
+		PortOverrides:    map[string]int{"rest": 18221},
+	})
+	if err != nil {
+		t.Fatalf("deploy auto-1: %v", err)
+	}
+	i2, _, err := env.svc.DeployInstance(env.ctx, actor, core.DeployInstanceRequest{
+		HostID:           "local",
+		Slug:             "auto-2",
+		GameID:           "dummy",
+		AutoStart:        true,
+		RAMReservationMB: 4096,
+		PortOverrides:    map[string]int{"rest": 18222},
+	})
+	if err != nil {
+		t.Fatalf("deploy auto-2: %v", err)
+	}
+	i3, _, err := env.svc.DeployInstance(env.ctx, actor, core.DeployInstanceRequest{
+		HostID:           "local",
+		Slug:             "auto-3",
+		GameID:           "dummy",
+		AutoStart:        true,
+		RAMReservationMB: 1024,
+		PortOverrides:    map[string]int{"rest": 18223},
+	})
+	if err != nil {
+		t.Fatalf("deploy auto-3: %v", err)
+	}
+
+	env.query.set(i1.ID, 1) // block eviction of auto-1 so auto-2 must be skipped
+	if err := env.svc.ReconcileAutoStart(env.ctx); err != nil {
+		t.Fatalf("reconcile auto start: %v", err)
+	}
+
+	s1, _ := env.store.GetInstance(env.ctx, i1.ID)
+	s2, _ := env.store.GetInstance(env.ctx, i2.ID)
+	s3, _ := env.store.GetInstance(env.ctx, i3.ID)
+	if s1.Status != core.StatusRunning || s2.Status != core.StatusStopped || s3.Status != core.StatusRunning {
+		t.Fatalf("unexpected auto-start states: s1=%s s2=%s s3=%s", s1.Status, s2.Status, s3.Status)
+	}
+
+	// ReplaceNotifier idempotency
+	n1 := &fakeNotifier{name: "discord"}
+	n2 := &fakeNotifier{name: "discord"}
+	env.svc.ReplaceNotifier(n1)
+	env.svc.ReplaceNotifier(n2)
+	_ = env.svc.Notify(env.ctx, core.NotificationEvent{Type: "test", Severity: core.SeverityInfo, Title: "hi"})
+	if len(n1.list()) != 0 || len(n2.list()) != 1 {
+		t.Fatalf("expected ReplaceNotifier to replace in-place without duplicates: n1=%d n2=%d", len(n1.list()), len(n2.list()))
+	}
+
+	// ProfileHost, RunDoctor, ProvisionHost, SetSetting/GetSetting/ListSettings
+	prof, rec, err := env.svc.ProfileHost(env.ctx, actor, "local")
+	if err != nil || prof == nil || rec == nil {
+		t.Fatalf("profile host: prof=%v rec=%v err=%v", prof, rec, err)
+	}
+	rep, err := env.svc.RunDoctor(env.ctx, actor, "local")
+	if err != nil || len(rep.Checks) == 0 {
+		t.Fatalf("run doctor: %v", err)
+	}
+	prov, err := env.svc.ProvisionHost(env.ctx, actor, core.ProvisionRequest{HostID: "local", Playbook: "site.yml"}, io.Discard)
+	if err != nil || !prov.Succeeded {
+		t.Fatalf("provision host: %v", err)
+	}
+	if err := env.svc.SetSetting(env.ctx, actor, core.Setting{Key: "auth.admin_password_hash", Value: "secret-hash", Encrypted: true}); err != nil {
+		t.Fatalf("set setting: %v", err)
+	}
+	gotSet, err := env.svc.GetSetting(env.ctx, "auth.admin_password_hash")
+	if err != nil || gotSet.Value != "secret-hash" {
+		t.Fatalf("get setting: %v", err)
+	}
+	settings, err := env.svc.ListSettings(env.ctx)
+	if err != nil || len(settings) != 1 {
+		t.Fatalf("list settings: %v", err)
+	}
+
+	// Verify secret redacted in audit_log!
+	audits, _ := env.svc.ListAudit(env.ctx, 50)
+	for _, a := range audits {
+		if a.Action == "setting.set" && strings.Contains(a.DetailsJSON, "secret-hash") {
+			t.Fatalf("secret setting leaked in audit log: %s", a.DetailsJSON)
+		}
+	}
+
+	// ExecRCON, BackupInstance/OpenBackup/RestoreBackup/DeleteBackup, RestartInstance, DeleteInstance
+	if _, err := env.svc.ExecRCON(env.ctx, actor, i1.ID, []string{"list"}); err != nil {
+		t.Fatalf("exec rcon: %v", err)
+	}
+	bkp, err := env.svc.BackupInstance(env.ctx, actor, i1.ID, core.BackupKindManual, "manual-test")
+	if err != nil {
+		t.Fatalf("backup instance: %v", err)
+	}
+	_, rc, err := env.svc.OpenBackup(env.ctx, bkp.ID)
+	if err != nil {
+		t.Fatalf("open backup: %v", err)
+	}
+	_ = rc.Close()
+	if err := env.svc.RestoreBackup(env.ctx, actor, bkp.ID); err != nil {
+		t.Fatalf("restore backup: %v", err)
+	}
+	if err := env.svc.DeleteBackup(env.ctx, actor, bkp.ID); err != nil {
+		t.Fatalf("delete backup: %v", err)
+	}
+	if err := env.svc.RestartInstance(env.ctx, actor, i3.ID); err != nil {
+		t.Fatalf("restart instance: %v", err)
+	}
+	if err := env.svc.DeleteInstance(env.ctx, actor, i3.ID, true); err != nil {
+		t.Fatalf("delete instance: %v", err)
+	}
+
+	// Dragonwilds log-tailing & manual player override
+	dw, _, err := env.svc.DeployInstance(env.ctx, actor, core.DeployInstanceRequest{
+		HostID: "local",
+		Slug:   "dw-logs",
+		GameID: "dragonwilds",
+		Config: map[string]string{"OWNER_ID": "76561198000000000"},
+	})
+	if err != nil {
+		t.Fatalf("deploy dragonwilds: %v", err)
+	}
+	env.docker.mu.Lock()
+	env.docker.containers[dw.ID].logs = []string{"LogNet: Join succeeded: Alice"}
+	env.docker.mu.Unlock()
+	if _, err := env.svc.StartInstance(env.ctx, actor, dw.ID); err != nil {
+		t.Fatalf("start dragonwilds: %v", err)
+	}
+	waitUntil(t, 2*time.Second, func() bool {
+		env.ingestor.mu.Lock()
+		defer env.ingestor.mu.Unlock()
+		return len(env.ingestor.lines[dw.ID]) > 0
+	}, "expected log tailer to forward dragonwilds logs to LogIngestor")
+
+	if err := env.svc.SetManualPlayerCount(env.ctx, actor, dw.ID, 4); err != nil {
+		t.Fatalf("set manual player count: %v", err)
+	}
+	if err := env.svc.ClearManualPlayerCount(env.ctx, actor, dw.ID); err != nil {
+		t.Fatalf("clear manual player count: %v", err)
+	}
+
+	// Check audit completeness for all major actions
+	allAudits, _ := env.svc.ListAudit(env.ctx, 100)
+	var seenActions = map[string]bool{}
+	for _, a := range allAudits {
+		seenActions[a.Action] = true
+		var raw json.RawMessage
+		if a.DetailsJSON != "" && !json.Valid([]byte(a.DetailsJSON)) {
+			t.Fatalf("invalid details json in audit %d: %s", a.ID, a.DetailsJSON)
+		}
+		_ = raw
+	}
+	for _, expected := range []string{
+		"host.register", "host.profile", "host.doctor", "host.provision", "setting.set",
+		"instance.deploy", "instance.start", "instance.restart", "instance.delete",
+		"instance.exec", "backup.create", "backup.restore", "backup.delete",
+		"instance.player_override", "instance.player_override_clear",
+	} {
+		if !seenActions[expected] {
+			t.Fatalf("missing expected audit action %q in %v", expected, seenActions)
+		}
+	}
+}
+
+func waitUntil(t *testing.T, timeout time.Duration, cond func() bool, msg string) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		if cond() {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatal(msg)
+}
+
+func buildZipBytes(t *testing.T, files map[string]string) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	zw := zip.NewWriter(&buf)
+	for name, body := range files {
+		w, err := zw.Create(name)
+		if err != nil {
+			t.Fatalf("zip create %s: %v", name, err)
+		}
+		if _, err := w.Write([]byte(body)); err != nil {
+			t.Fatalf("zip write %s: %v", name, err)
+		}
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatalf("zip close: %v", err)
+	}
+	return buf.Bytes()
+}
+
+func buildTarGzBytes(t *testing.T, files map[string]string) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	gw := gzip.NewWriter(&buf)
+	tw := tar.NewWriter(gw)
+	for name, body := range files {
+		hdr := &tar.Header{
+			Name:     name,
+			Mode:     0o644,
+			Size:     int64(len(body)),
+			Typeflag: tar.TypeReg,
+		}
+		if err := tw.WriteHeader(hdr); err != nil {
+			t.Fatalf("tar header %s: %v", name, err)
+		}
+		if _, err := tw.Write([]byte(body)); err != nil {
+			t.Fatalf("tar write %s: %v", name, err)
+		}
+	}
+	if err := tw.Close(); err != nil {
+		t.Fatalf("tar close: %v", err)
+	}
+	if err := gw.Close(); err != nil {
+		t.Fatalf("gzip close: %v", err)
+	}
+	return buf.Bytes()
+}
+
+func TestUpdateInstance_PullFailureDoesNotLeaveStaleUpdatingState(t *testing.T) {
+	env := setupTestEnv(t, 16384)
+	actor := core.Actor{Type: core.ActorWeb, ID: "admin"}
+
+	inst, _, err := env.svc.DeployInstance(env.ctx, actor, core.DeployInstanceRequest{
+		HostID:           "local",
+		Slug:             "pull-fail",
+		GameID:           "dummy",
+		StartAfterDeploy: true,
+	})
+	if err != nil {
+		t.Fatalf("deploy+start: %v", err)
+	}
+
+	env.docker.mu.Lock()
+	env.docker.pullErr = errors.New("registry timeout")
+	env.docker.mu.Unlock()
+
+	_, err = env.svc.UpdateInstance(env.ctx, actor, inst.ID)
+	if err == nil {
+		t.Fatal("expected UpdateInstance to fail when PullImage fails")
+	}
+
+	got, getErr := env.store.GetInstance(env.ctx, inst.ID)
+	if getErr != nil {
+		t.Fatalf("GetInstance: %v", getErr)
+	}
+	info, _ := env.docker.Inspect(env.ctx, inst.ID)
+	if got.Status == core.StatusUpdating {
+		t.Fatalf("instance stuck in StatusUpdating after PullImage failure (container state=%v)", info.State)
+	}
+	if got.Status == core.StatusRunning && info.State != "running" {
+		t.Fatalf("DB reports running while container state is %q", info.State)
+	}
+}
+
+func TestImportWorld_RejectsWritingThroughPreexistingSymlink(t *testing.T) {
+	env := setupTestEnv(t, 16384)
+	actor := core.Actor{Type: core.ActorWeb, ID: "admin"}
+
+	mc, _, err := env.svc.DeployInstance(env.ctx, actor, core.DeployInstanceRequest{
+		HostID:           "local",
+		Slug:             "mc-sym",
+		GameID:           "minecraft",
+		Config:           map[string]string{"EULA": "TRUE"},
+		StartAfterDeploy: true,
+	})
+	if err != nil {
+		t.Fatalf("deploy mc: %v", err)
+	}
+
+	victimPath := filepath.Join(env.tmpDir, "outside_victim.txt")
+	if err := os.WriteFile(victimPath, []byte("DO_NOT_OVERWRITE"), 0o644); err != nil {
+		t.Fatalf("write victim: %v", err)
+	}
+
+	worldDir := filepath.Join(mc.DataDir, "world")
+	if err := os.MkdirAll(worldDir, 0o755); err != nil {
+		t.Fatalf("mkdir worldDir: %v", err)
+	}
+	if err := os.Symlink(victimPath, filepath.Join(worldDir, "level.dat")); err != nil {
+		t.Fatalf("symlink level.dat: %v", err)
+	}
+
+	zipData := buildZipBytes(t, map[string]string{
+		"level.dat": "PWNED_CONTENT",
+	})
+	_, _, err = env.svc.ImportWorld(env.ctx, actor, mc.ID, "world.zip", bytes.NewReader(zipData))
+	if err == nil {
+		t.Fatalf("expected ImportWorld to reject writing through pre-existing symlink")
+	}
+
+	after, readErr := os.ReadFile(victimPath)
+	if readErr != nil {
+		t.Fatalf("read victim: %v", readErr)
+	}
+	if string(after) != "DO_NOT_OVERWRITE" {
+		t.Fatalf("ImportWorld overwrote symlink target outside DataDir: got %q", string(after))
+	}
+}
+
+func TestDeployInstance_ConcurrentAutoPortAllocation(t *testing.T) {
+	env := setupTestEnv(t, 16384)
+	actor := core.Actor{Type: core.ActorWeb, ID: "admin"}
+
+	const workers = 4
+	var wg sync.WaitGroup
+	errs := make(chan error, workers)
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			_, _, err := env.svc.DeployInstance(env.ctx, actor, core.DeployInstanceRequest{
+				HostID:        "local",
+				Slug:          filepath.Base(t.Name()) + "-" + string(rune('a'+idx)),
+				GameID:        "minecraft",
+				Config:        map[string]string{"EULA": "TRUE"},
+				PortOverrides: map[string]int{"game": 0, "rcon": 0},
+			})
+			errs <- err
+		}(i)
+	}
+	wg.Wait()
+	close(errs)
+
+	for err := range errs {
+		if err != nil {
+			t.Fatalf("concurrent DeployInstance with auto port allocation failed: %v", err)
+		}
+	}
+}
+
+func TestAutoRollback_RollbackItselfCrashesDoesNotLoop(t *testing.T) {
+	env := setupTestEnv(t, 16384)
+	actor := core.Actor{Type: core.ActorWeb, ID: "admin"}
+
+	inst, _, err := env.svc.DeployInstance(env.ctx, actor, core.DeployInstanceRequest{
+		HostID:           "local",
+		Slug:             "rb-fail-self",
+		GameID:           "dummy",
+		Config:           map[string]string{"SIM_SERVER_NAME": "good", "SIM_CRASH_ON_START": "false"},
+		StartAfterDeploy: true,
+	})
+	if err != nil {
+		t.Fatalf("deploy+start: %v", err)
+	}
+
+	// Force every Start after Stop to crash (so both the new config and the rollback crash).
+	env.docker.onStart = func(_ string, c *fakeContainer) error {
+		c.info.State = "exited"
+		c.info.ExitCode = 1
+		c.info.Health = "unhealthy"
+		c.logs = append(c.logs, "fatal error during startup")
+		return nil
+	}
+
+	rbInst, err := env.svc.UpdateInstanceConfig(env.ctx, actor, inst.ID, map[string]string{
+		"SIM_SERVER_NAME":    "bad",
+		"SIM_CRASH_ON_START": "false",
+	}, nil)
+	if err == nil {
+		t.Fatal("expected error when both update and rollback crash")
+	}
+	if rbInst.Status != core.StatusCrashed {
+		t.Fatalf("expected StatusCrashed when rollback itself crashes, got %s", rbInst.Status)
+	}
+	if rbInst.RollbackAttempts != 1 {
+		t.Fatalf("expected RollbackAttempts == 1, got %d", rbInst.RollbackAttempts)
+	}
+	if rbInst.DesiredState != "stopped" {
+		t.Fatalf("expected DesiredState == stopped, got %q", rbInst.DesiredState)
+	}
+}
+
+func TestReconcileAutoStart_ClearsStaleRunningStatusBeforeBootRAMCheck(t *testing.T) {
+	// 8192 MB host -> 6656 MB usable RAM.
+	env := setupTestEnv(t, 8192)
+	actor := core.Actor{Type: core.ActorCLI, ID: "admin"}
+
+	// Instance A: auto_start=false, 4096 MB, stale StatusRunning in DB while container is exited.
+	staleA, _, err := env.svc.DeployInstance(env.ctx, actor, core.DeployInstanceRequest{
+		HostID:           "local",
+		Slug:             "stale-a",
+		GameID:           "dummy",
+		AutoStart:        false,
+		RAMReservationMB: 4096,
+		PortOverrides:    map[string]int{"rest": 18241},
+	})
+	if err != nil {
+		t.Fatalf("deploy stale-a: %v", err)
+	}
+	staleA.Status = core.StatusRunning
+	staleA.DesiredState = "running"
+	if err := env.store.UpdateInstance(env.ctx, staleA); err != nil {
+		t.Fatalf("mark stale-a running in DB: %v", err)
+	}
+
+	// Instance B: auto_start=true, 4096 MB, also stale StatusRunning in DB while container is exited.
+	autoB, _, err := env.svc.DeployInstance(env.ctx, actor, core.DeployInstanceRequest{
+		HostID:           "local",
+		Slug:             "auto-b",
+		GameID:           "dummy",
+		AutoStart:        true,
+		RAMReservationMB: 4096,
+		PortOverrides:    map[string]int{"rest": 18242},
+	})
+	if err != nil {
+		t.Fatalf("deploy auto-b: %v", err)
+	}
+	autoB.Status = core.StatusRunning
+	autoB.DesiredState = "running"
+	if err := env.store.UpdateInstance(env.ctx, autoB); err != nil {
+		t.Fatalf("mark auto-b running in DB: %v", err)
+	}
+
+	// Simulate post-reboot container states (both exited).
+	env.docker.mu.Lock()
+	env.docker.containers[staleA.ID].info.State = "exited"
+	env.docker.containers[autoB.ID].info.State = "exited"
+	env.docker.mu.Unlock()
+
+	if err := env.svc.ReconcileAutoStart(env.ctx); err != nil {
+		t.Fatalf("reconcile auto start: %v", err)
+	}
+
+	gotA, _ := env.store.GetInstance(env.ctx, staleA.ID)
+	gotB, _ := env.store.GetInstance(env.ctx, autoB.ID)
+	if gotA.Status != core.StatusStopped {
+		t.Fatalf("expected stale-a reset to stopped, got %s", gotA.Status)
+	}
+	if gotB.Status != core.StatusRunning {
+		t.Fatalf("expected auto-b started cleanly to running, got %s", gotB.Status)
+	}
+}
+
+func TestDeployAndUpdateInstance_DiskHeadroomCheck(t *testing.T) {
+	env := setupTestEnv(t, 16384)
+	actor := core.Actor{Type: core.ActorWeb, ID: "admin"}
+
+	if err := env.svc.SetSetting(env.ctx, actor, core.Setting{
+		Key:   "disk.min_free_percent",
+		Value: "15",
+	}); err != nil {
+		t.Fatalf("set disk.min_free_percent: %v", err)
+	}
+
+	// 12% free < 15% threshold -> DeployInstance must fail with ErrInsufficientDisk.
+	env.diskMu.Lock()
+	env.diskTotal = 1000
+	env.diskFree = 120
+	env.diskMu.Unlock()
+
+	_, _, err := env.svc.DeployInstance(env.ctx, actor, core.DeployInstanceRequest{
+		HostID: "local",
+		Slug:   "disk-fail-deploy",
+		GameID: "dummy",
+	})
+	if !errors.Is(err, core.ErrInsufficientDisk) {
+		t.Fatalf("expected ErrInsufficientDisk on DeployInstance, got %v", err)
+	}
+
+	// Restore headroom to 50% -> DeployInstance succeeds.
+	env.diskMu.Lock()
+	env.diskFree = 500
+	env.diskMu.Unlock()
+
+	inst, _, err := env.svc.DeployInstance(env.ctx, actor, core.DeployInstanceRequest{
+		HostID:           "local",
+		Slug:             "disk-fail-update",
+		GameID:           "dummy",
+		StartAfterDeploy: true,
+	})
+	if err != nil {
+		t.Fatalf("deploy with healthy disk: %v", err)
+	}
+
+	// Drop headroom to 10% (< 15%) -> UpdateInstance must fail with ErrInsufficientDisk without stopping server.
+	env.diskMu.Lock()
+	env.diskFree = 100
+	env.diskMu.Unlock()
+
+	_, err = env.svc.UpdateInstance(env.ctx, actor, inst.ID)
+	if !errors.Is(err, core.ErrInsufficientDisk) {
+		t.Fatalf("expected ErrInsufficientDisk on UpdateInstance, got %v", err)
+	}
+	got, _ := env.store.GetInstance(env.ctx, inst.ID)
+	if got.Status != core.StatusRunning {
+		t.Fatalf("expected server to remain running when UpdateInstance fails disk pre-check, got %s", got.Status)
+	}
+}

@@ -238,3 +238,33 @@ type Notifier interface {
 	Name() string
 	Send(ctx context.Context, event NotificationEvent) error
 }
+
+// CatalogProvider supplies game manifests, config validation, save validation, and Compose rendering.
+type CatalogProvider interface {
+	GetGame(gameID string) (*GameManifest, error)
+	ListGames() ([]GameManifest, error)
+	RenderCompose(gameID string, params ComposeRenderParams) ([]byte, error)
+	ValidateConfig(gameID string, cfg map[string]string) error
+	ValidateSaveFiles(gameID string, paths []string) (*SaveValidationResult, error)
+}
+
+// CrashTranslator translates container exit status and logs into plain-English diagnoses.
+type CrashTranslator interface {
+	Diagnose(gameID string, exitCode int, oomKilled bool, logTail []string) *CrashDiagnosis
+}
+
+// DoctorRunner executes host networking, firewall, disk, and SMART diagnostic checks.
+type DoctorRunner interface {
+	Run(ctx context.Context, hostID string) (*DoctorReport, error)
+}
+
+// LogIngestor feeds container stdout lines into a log-based player tracker (e.g. Dragonwilds).
+type LogIngestor interface {
+	IngestLine(instanceID, line string)
+}
+
+// ManualPlayerOverride supports manual player-count overrides and resets for log-tracked games.
+type ManualPlayerOverride interface {
+	SetManualCount(instanceID string, count int)
+	ClearManualCount(instanceID string)
+}

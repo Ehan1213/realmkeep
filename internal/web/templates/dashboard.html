@@ -1,0 +1,135 @@
+{{define "title"}}Dashboard — realmkeep{{end}}
+{{define "content"}}
+<div data-sse-dashboard="1"></div>
+
+<div class="grid">
+  <div class="card">
+    <h2>Host Overview {{if .Host}}— {{.Host.Name}}{{end}}</h2>
+    <div class="stat-row">
+      <span>CPU Cores</span>
+      <span>{{if .Host}}{{.Host.CPUCores}} cores{{else}}—{{end}} {{if .HostProfile}}({{.HostProfile.CPUModel}}){{end}}</span>
+    </div>
+    <div class="stat-row">
+      <span>Reserved Game RAM</span>
+      <span data-host-ram-text>{{.RAMReservedMB}} / {{.RAMTotalMB}} MB (Usable: {{.UsableRAMMB}} MB)</span>
+    </div>
+    <div class="meter"><span style="width: {{.RAMPercent}}%;" class="{{if ge .RAMPercent 85}}warn{{end}}"></span></div>
+
+    <div class="stat-row">
+      <span>Data Disk Usage ({{.DataPath}})</span>
+      <span>{{.DataDiskSummary}}</span>
+    </div>
+    <div class="meter"><span style="width: {{.DataDiskPercent}}%;" class="{{if ge .DataDiskPercent 85}}warn{{end}}"></span></div>
+  </div>
+
+  <div class="card">
+    <h2>Host Doctor Summary</h2>
+    {{if .DoctorReport}}
+      <table>
+        <tbody>
+          {{range .DoctorReport.Checks}}
+          <tr>
+            <td><strong>{{.Name}}</strong></td>
+            <td><span class="badge {{.Status}}">{{.Status}}</span></td>
+            <td>{{.Summary}}{{if .Suggestion}}<div class="help">{{.Suggestion}}</div>{{end}}</td>
+          </tr>
+          {{end}}
+        </tbody>
+      </table>
+    {{else}}
+      <p class="muted">Doctor checks have not been run yet.</p>
+    {{end}}
+    <div class="btn-row">
+      <form class="inline" method="post" action="/network/doctor">
+        <button class="btn sm" type="submit">Run Doctor Checks</button>
+      </form>
+      <a class="btn sm" href="/network">Network &amp; Ports</a>
+    </div>
+  </div>
+</div>
+
+<div class="card">
+  <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:0.5rem;">
+    <h2 style="margin:0;">Game Server Instances</h2>
+    <a class="btn primary" href="/instances/new">+ Deploy New Server</a>
+  </div>
+</div>
+
+{{if not .Instances}}
+<div class="card">
+  <p class="muted">No game server instances deployed yet. <a href="/instances/new">Deploy your first server</a>.</p>
+</div>
+{{else}}
+<div class="grid">
+  {{range .Instances}}
+  <div class="card">
+    <div style="display:flex; justify-content:space-between; align-items:flex-start; gap:0.5rem;">
+      <div>
+        <h3 style="margin-bottom:0.2rem;"><a href="/instances/{{.Instance.ID}}">{{.Instance.DisplayName}}</a></h3>
+        <div class="muted mono" style="font-size:0.8rem;">{{.Instance.Slug}} · {{.Instance.GameID}}</div>
+      </div>
+      <div>
+        <span class="badge {{.Instance.Status}}" data-inst-status="{{.Instance.ID}}">{{.Instance.Status}}</span>
+        {{if .Instance.UpdateAvailable}}
+        <span class="badge info">Update Available</span>
+        {{end}}
+      </div>
+    </div>
+
+    {{if .Diagnosis}}
+    <div class="alert bad" style="margin-top:0.75rem;">
+      <strong>{{.Diagnosis.Title}} ({{.Diagnosis.Code}})</strong>
+      <div>{{.Diagnosis.Summary}}</div>
+      {{if .Diagnosis.Suggestion}}<div class="help" style="color:#fecaca;">Fix: {{.Diagnosis.Suggestion}}</div>{{end}}
+    </div>
+    {{else if .Instance.LastError}}
+    <div class="alert warn" style="margin-top:0.75rem;">
+      <strong>Last Error:</strong> {{.Instance.LastError}}
+    </div>
+    {{end}}
+
+    <div style="margin-top:0.75rem;">
+      <div class="stat-row">
+        <span>Players</span>
+        <span data-inst-players="{{.Instance.ID}}">
+          {{if .Players}}{{.Players.Online}}{{if gt .Players.Max 0}} / {{.Players.Max}}{{end}} ({{.Players.Source}}){{else}}—{{end}}
+        </span>
+      </div>
+      <div class="stat-row">
+        <span>RAM</span>
+        <span>{{if .Stats}}{{.Stats.MemoryUsageMB}} / {{else}}{{end}}{{.Instance.RAMReservationMB}} MB reserved (limit {{.Instance.RAMLimitMB}} MB)</span>
+      </div>
+      {{if .Instance.AvailableVersion}}
+      <div class="stat-row">
+        <span>Version</span>
+        <span class="mono">{{.Instance.CurrentVersion}} → {{.Instance.AvailableVersion}}</span>
+      </div>
+      {{end}}
+    </div>
+
+    <div class="btn-row">
+      {{if eq .Instance.Status "running"}}
+      <form class="inline" method="post" action="/instances/{{.Instance.ID}}/stop">
+        <button class="btn sm" type="submit">Stop</button>
+      </form>
+      <form class="inline" method="post" action="/instances/{{.Instance.ID}}/restart">
+        <button class="btn sm" type="submit">Restart</button>
+      </form>
+      {{else}}
+      <form class="inline" method="post" action="/instances/{{.Instance.ID}}/start">
+        <button class="btn sm primary" type="submit">Start</button>
+      </form>
+      {{end}}
+      <form class="inline" method="post" action="/instances/{{.Instance.ID}}/backup">
+        <button class="btn sm" type="submit">Backup</button>
+      </form>
+      <form class="inline" method="post" action="/instances/{{.Instance.ID}}/update">
+        <button class="btn sm" type="submit">Update</button>
+      </form>
+      <a class="btn sm" href="/instances/{{.Instance.ID}}">Manage</a>
+    </div>
+  </div>
+  {{end}}
+</div>
+{{end}}
+{{end}}

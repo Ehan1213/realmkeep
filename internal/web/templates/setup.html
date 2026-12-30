@@ -1,0 +1,105 @@
+{{define "title"}}First-Boot Setup — realmkeep{{end}}
+{{define "content"}}
+<div class="card">
+  <h2>realmkeep Setup Wizard</h2>
+  <div class="steps">
+    <span class="step-pill {{if eq .Step 1}}active{{end}}">1. Admin Password</span>
+    <span class="step-pill {{if eq .Step 2}}active{{end}}">2. Hardware &amp; Storage</span>
+    <span class="step-pill {{if eq .Step 3}}active{{end}}">3. Network &amp; Access</span>
+    <span class="step-pill {{if eq .Step 4}}active{{end}}">4. Host Provisioning</span>
+  </div>
+
+  {{if eq .Step 1}}
+  <form method="post" action="/setup">
+    <input type="hidden" name="step" value="1">
+    <h3>Step 1: Create Administrator Password</h3>
+    <p class="muted">This password protects the embedded control panel via bcrypt and signed HttpOnly sessions.</p>
+    <div class="field">
+      <label for="password">Administrator Password</label>
+      <input id="password" name="password" type="password" autocomplete="new-password" required>
+    </div>
+    <div class="field">
+      <label for="confirm_password">Confirm Password</label>
+      <input id="confirm_password" name="confirm_password" type="password" autocomplete="new-password">
+    </div>
+    <button class="btn primary" type="submit">Save Password &amp; Continue</button>
+  </form>
+  {{else if eq .Step 2}}
+  <h3>Step 2: Hardware Profile &amp; Storage Tiers</h3>
+  {{if .Profile}}
+  <div class="alert">
+    <strong>Detected Host:</strong> {{.Profile.Hostname}} ({{.Profile.OSVersion}}) — {{.Profile.CPUModel}} ({{.Profile.CPUCores}} cores, {{.Profile.RAMTotalMB}} MB RAM)
+    {{if .Recommendation}}
+    <br><span class="muted">Usable Game RAM: {{.Recommendation.UsableGameRAMMB}} MB (OS Reserve: {{.Recommendation.OSReserveRAMMB}} MB)</span>
+    {{end}}
+  </div>
+  {{if .Profile.BlockDevices}}
+  <table style="margin-bottom: 1rem;">
+    <thead><tr><th>Device</th><th>Type</th><th>Size</th><th>Mount</th></tr></thead>
+    <tbody>
+      {{range .Profile.BlockDevices}}
+      <tr>
+        <td class="mono">{{.Path}}</td>
+        <td>{{if .Rotational}}HDD{{else}}SSD/NVMe{{end}} ({{.Transport}})</td>
+        <td>{{.SizeBytes}} B</td>
+        <td class="mono">{{.MountPoint}}</td>
+      </tr>
+      {{end}}
+    </tbody>
+  </table>
+  {{end}}
+  {{end}}
+  <form method="post" action="/setup">
+    <input type="hidden" name="step" value="2">
+    <div class="field">
+      <label for="host_name">Host Display Name</label>
+      <input id="host_name" name="host_name" type="text" value="{{.HostName}}" required>
+    </div>
+    <div class="field">
+      <label for="data_path">Active World / Game Data Path (Fast SSD/NVMe)</label>
+      <input id="data_path" name="data_path" type="text" value="{{.DataPath}}" required>
+    </div>
+    <div class="field">
+      <label for="backup_path">Backup Archive Path (HDD or Secondary Tier)</label>
+      <input id="backup_path" name="backup_path" type="text" value="{{.BackupPath}}" required>
+    </div>
+    <button class="btn primary" type="submit">Save Storage &amp; Continue</button>
+  </form>
+  {{else if eq .Step 3}}
+  <h3>Step 3: Network, DDNS &amp; Tailscale</h3>
+  <form method="post" action="/setup">
+    <input type="hidden" name="step" value="3">
+    <div class="field">
+      <label for="ddns_domain">DDNS / Public Domain (Optional)</label>
+      <input id="ddns_domain" name="ddns_domain" type="text" value="{{.DDNSDomain}}" placeholder="play.example.com">
+    </div>
+    <div class="field">
+      <label><input type="checkbox" name="tailscale_enabled" value="true" {{if .TailscaleEnabled}}checked{{end}}> Enable Tailscale overlay access</label>
+    </div>
+    <div class="field">
+      <label for="tailscale_ip">Tailscale IP (Optional)</label>
+      <input id="tailscale_ip" name="tailscale_ip" type="text" value="{{.TailscaleIP}}" placeholder="100.x.y.z">
+    </div>
+    <button class="btn primary" type="submit">Save Network &amp; Continue</button>
+  </form>
+  {{else}}
+  <h3>Step 4: Disposable Loopback Ansible Provisioning</h3>
+  <p class="muted">Run host hardening (UFW, DOCKER-USER chain, Docker log caps, storage permissions) or finish setup.</p>
+  <form method="post" action="/setup/provision" class="inline">
+    <button class="btn primary" type="submit">Run Host Provisioning</button>
+  </form>
+  <form method="post" action="/setup/complete" class="inline">
+    <button class="btn" type="submit">Complete Setup &amp; Open Dashboard</button>
+  </form>
+  {{if and .ProvisionRunID (not .ProvisionDone)}}
+  <div style="margin-top: 1rem;">
+    <pre class="logbox" data-sse-provision="/setup/provision/stream?run={{.ProvisionRunID}}"></pre>
+  </div>
+  {{else if .ProvisionOutput}}
+  <div style="margin-top: 1rem;">
+    <pre class="logbox">{{.ProvisionOutput}}</pre>
+  </div>
+  {{end}}
+  {{end}}
+</div>
+{{end}}

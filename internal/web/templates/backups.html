@@ -1,0 +1,68 @@
+{{define "title"}}Backups — realmkeep{{end}}
+{{define "content"}}
+<div class="card">
+  <h2>Backups &amp; Checkpoints</h2>
+  <p class="muted">Create manual backups, download <code>.tar.zst</code> archives, or restore tagged auto-rollback checkpoints.</p>
+  {{if .Instances}}
+  <form method="post" action="/backups/create" style="display:flex; gap:0.75rem; flex-wrap:wrap; align-items:flex-end;">
+    <div class="field" style="margin-bottom:0; min-width:220px;">
+      <label for="instance_id">Instance</label>
+      <select id="instance_id" name="instance_id" required>
+        {{range .Instances}}
+        <option value="{{.ID}}">{{.DisplayName}} ({{.Slug}})</option>
+        {{end}}
+      </select>
+    </div>
+    <div class="field" style="margin-bottom:0;">
+      <label for="tag">Tag (optional, use "pinned" to keep)</label>
+      <input id="tag" name="tag" type="text" placeholder="manual">
+    </div>
+    <button class="btn primary" type="submit">Create Manual Backup</button>
+  </form>
+  {{else}}
+  <p class="muted">Deploy an instance first to create backups.</p>
+  {{end}}
+</div>
+
+<div class="card">
+  <h3>Stored Archives</h3>
+  {{if not .Backups}}
+  <p class="muted">No backups found.</p>
+  {{else}}
+  <table>
+    <thead>
+      <tr>
+        <th>Instance</th>
+        <th>Kind / Tag</th>
+        <th>Size</th>
+        <th>Created</th>
+        <th>Status</th>
+        <th>Actions</th>
+      </tr>
+    </thead>
+    <tbody>
+      {{range .Backups}}
+      <tr>
+        <td><a href="/instances/{{.Backup.InstanceID}}">{{.InstanceSlug}}</a></td>
+        <td><span class="badge">{{.Backup.Kind}}</span> {{if .Backup.Tag}}<span class="mono">{{.Backup.Tag}}</span>{{end}}</td>
+        <td class="mono">{{.Backup.SizeBytes}} B</td>
+        <td class="mono">{{.Backup.CreatedAt.Format "2006-01-02 15:04:05"}}</td>
+        <td><span class="badge ok">{{.Backup.Status}}</span></td>
+        <td>
+          <div class="btn-row" style="margin-top:0;">
+            <a class="btn sm" href="/backups/{{.Backup.ID}}/download">Download .tar.zst</a>
+            <form class="inline" method="post" action="/backups/{{.Backup.ID}}/restore">
+              <button class="btn sm primary" type="submit">Restore</button>
+            </form>
+            <form class="inline" method="post" action="/backups/{{.Backup.ID}}/delete">
+              <button class="btn sm danger" type="submit">Delete</button>
+            </form>
+          </div>
+        </td>
+      </tr>
+      {{end}}
+    </tbody>
+  </table>
+  {{end}}
+</div>
+{{end}}

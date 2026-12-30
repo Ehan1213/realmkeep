@@ -1,0 +1,97 @@
+---
+- name: Set UFW default incoming policy to deny
+  community.general.ufw:
+    direction: incoming
+    policy: deny
+
+- name: Set UFW default outgoing policy to allow
+  community.general.ufw:
+    direction: outgoing
+    policy: allow
+
+- name: Allow SSH traffic through UFW
+  community.general.ufw:
+    rule: allow
+    port: "22"
+    proto: tcp
+    comment: "SSH"
+
+- name: Allow configured game ports through UFW
+  community.general.ufw:
+    rule: allow
+    port: "{{ item.port | string }}"
+    proto: "{{ item.proto | default('tcp') }}"
+    comment: "{{ item.comment | default('realmkeep-game') }}"
+  loop: "{{ allowed_ports }}"
+
+- name: Enable UFW
+  community.general.ufw:
+    state: enabled
+
+- name: Ensure DOCKER-USER iptables chain exists
+  ansible.builtin.command: iptables -N DOCKER-USER
+  register: docker_user_create
+  changed_when: docker_user_create.rc == 0
+  failed_when: docker_user_create.rc != 0 and ('Chain already exists' not in docker_user_create.stderr)
+
+- name: Allow established and related return traffic in DOCKER-USER
+  ansible.builtin.iptables:
+    chain: DOCKER-USER
+    ctstate:
+      - ESTABLISHED
+      - RELATED
+    jump: RETURN
+    action: insert
+    rule_num: 1
+
+- name: Allow loopback traffic in DOCKER-USER
+  ansible.builtin.iptables:
+    chain: DOCKER-USER
+    in_interface: lo
+    jump: RETURN
+
+- name: Drop unsolicited external ingress to Docker containers unless explicitly allowed
+  ansible.builtin.iptables:
+    chain: DOCKER-USER
+    in_interface: "!docker0"
+    jump: DROP
+    comment: "realmkeep-docker-isolation"
+
+- name: Ensure DOCKER-USER persistence script exists
+  ansible.builtin.copy:
+    dest: /usr/local/sbin/realmkeep-docker-user.sh
+    mode: "0755"
+    content: |
+      #!/usr/bin/env bash
+      set -euo pipefail
+      iptables -N DOCKER-USER 2>/dev/null || true
+      iptables -C DOCKER-USER -m conntrack --ctstate ESTABLISHED,RELATED -j RETURN 2>/dev/null || \
+        iptables -I DOCKER-USER 1 -m conntrack --ctstate ESTABLISHED,RELATED -j RETURN
+      iptables -C DOCKER-USER -i lo -j RETURN 2>/dev/null || \
+        iptables -A DOCKER-USER -i lo -j RETURN
+      iptables -C DOCKER-USER ! -i docker0 -j DROP -m comment --comment "realmkeep-docker-isolation" 2>/dev/null || \
+        iptables -A DOCKER-USER ! -i docker0 -j DROP -m comment --comment "realmkeep-docker-isolation"
+
+- name: Install systemd unit to restore DOCKER-USER rules on boot
+  ansible.builtin.copy:
+    dest: /etc/systemd/system/realmkeep-docker-user.service
+    mode: "0644"
+    content: |
+      [Unit]
+      Description=Realmkeep DOCKER-USER iptables isolation
+      After=docker.service ufw.service
+      Requires=docker.service
+
+      [Service]
+      Type=oneshot
+      ExecStart=/usr/local/sbin/realmkeep-docker-user.sh
+      RemainAfterExit=yes
+
+      [Install]
+      WantedBy=multi-user.target
+
+- name: Enable realmkeep-docker-user service
+  ansible.builtin.systemd:
+    name: realmkeep-docker-user.service
+    enabled: true
+    daemon_reload: true

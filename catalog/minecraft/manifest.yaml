@@ -1,0 +1,101 @@
+id: minecraft
+name: Minecraft (Java)
+description: Dedicated Minecraft Java Edition server (Paper, Fabric, or Vanilla) using itzg/minecraft-server.
+image: itzg/minecraft-server:latest
+query_mode: slp
+update_mode: mojang-papermc
+startup_timeout_sec: 180
+ram_formula:
+  base_mb: 2048
+  per_player_mb: 256
+  recommended_mb: 4096
+  warning_below_mb: 2048
+  warning_text: "Minecraft Java servers typically need at least 2 GB RAM; modded servers need 4-8 GB."
+ports:
+  - purpose: game
+    protocol: tcp
+    container_port: 25565
+    default_host: 25565
+    internal: false
+    exact_port_match: false
+  - purpose: rcon
+    protocol: tcp
+    container_port: 25575
+    default_host: 25575
+    internal: true
+    exact_port_match: false
+config_schema:
+  - key: EULA
+    label: Accept Minecraft EULA
+    type: bool
+    required: true
+    default: "TRUE"
+    help: Must be TRUE to run the Minecraft server.
+    env_var: EULA
+  - key: TYPE
+    label: Server Type
+    type: enum
+    default: PAPER
+    options:
+      - PAPER
+      - FABRIC
+      - VANILLA
+    help: Paper is recommended for performance; Fabric for mods; Vanilla for pure survival.
+    env_var: TYPE
+  - key: VERSION
+    label: Game Version
+    type: string
+    default: LATEST
+    help: Specific Minecraft version (e.g. 1.21.4) or LATEST.
+    env_var: VERSION
+  - key: MEMORY
+    label: JVM Heap Memory
+    type: string
+    default: 4G
+    help: JVM heap limit passed to itzg/minecraft-server (e.g. 4G).
+    env_var: MEMORY
+  - key: ENABLE_AUTOPAUSE
+    label: Enable Autopause
+    type: bool
+    default: "false"
+    help: Pauses the server process when no players are connected.
+    env_var: ENABLE_AUTOPAUSE
+  - key: MODPACK
+    label: Modpack URL / Slug
+    type: string
+    help: Optional CurseForge/Modrinth modpack URL or slug.
+    env_var: MODPACK
+  - key: MOTD
+    label: Server MOTD
+    type: string
+    default: A Realmkeep Minecraft Server
+    env_var: MOTD
+  - key: MAX_PLAYERS
+    label: Max Players
+    type: int
+    default: "20"
+    env_var: MAX_PLAYERS
+  - key: RCON_PASSWORD
+    label: RCON Password
+    type: password
+    default: realmkeep-rcon
+    env_var: RCON_PASSWORD
+    advanced: true
+  - key: LEVEL
+    label: World Name
+    type: string
+    default: world
+    env_var: LEVEL
+    advanced: true
+pre_backup_hooks:
+  - rcon-cli save-off
+  - rcon-cli save-all
+post_backup_hooks:
+  - rcon-cli save-on
+save_import:
+  required_files:
+    - level.dat
+  target_subdir: world
+  world_name_config_key: LEVEL
+mod_dir: mods
+join_notes: Connect via Multiplayer -> Direct Connection using the server address and game port.
