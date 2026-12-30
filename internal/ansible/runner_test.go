@@ -15,6 +15,9 @@ import (
 )
 
 func TestValidateImageDigest(t *testing.T) {
+	if strings.HasSuffix(DefaultPinnedImageDigest, strings.Repeat("0", 64)) {
+		t.Fatalf("DefaultPinnedImageDigest must not be an all-zeros placeholder: %q", DefaultPinnedImageDigest)
+	}
 	valid := []string{
 		DefaultPinnedImageDigest,
 		"ghcr.io/ansible/runner@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
@@ -271,5 +274,14 @@ PLAY RECAP *********************************************************************
 	changed, failed := ParsePlayRecap(recap)
 	if changed != 3 || failed != 3 {
 		t.Fatalf("got changed=%d failed=%d, want changed=3 failed=3", changed, failed)
+	}
+}
+
+func TestNewDisposableRunnerEnvOverride(t *testing.T) {
+	custom := "quay.io/ansible/creator-ee@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	t.Setenv("REALMKEEP_ANSIBLE_IMAGE_DIGEST", custom)
+	r := NewDisposableRunner()
+	if r.PinnedImageDigest != custom {
+		t.Fatalf("got %q, want %q", r.PinnedImageDigest, custom)
 	}
 }

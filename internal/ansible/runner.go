@@ -31,8 +31,9 @@ import (
 //go:embed playbooks
 var PlaybooksFS embed.FS
 
-// DefaultPinnedImageDigest is the default digest-pinned Ansible execution environment image.
-const DefaultPinnedImageDigest = "quay.io/ansible/creator-ee@sha256:0000000000000000000000000000000000000000000000000000000000000000"
+// DefaultPinnedImageDigest is the default digest-pinned Ansible execution environment image
+// (quay.io/ansible/creator-ee:v24.2.0 multi-arch manifest list for linux/amd64 & linux/arm64).
+const DefaultPinnedImageDigest = "quay.io/ansible/creator-ee@sha256:335246cec55cde727eba150a4bcaa735bb2bc51d24d7410ff26a512f83871877"
 
 const ephemeralKeyPrefix = "realmkeep-ephemeral-"
 
@@ -56,10 +57,15 @@ type DisposableRunner struct {
 // Compile-time check that DisposableRunner satisfies core.AnsibleRunner.
 var _ core.AnsibleRunner = (*DisposableRunner)(nil)
 
-// NewDisposableRunner returns a DisposableRunner preconfigured with DefaultPinnedImageDigest.
+// NewDisposableRunner returns a DisposableRunner preconfigured with DefaultPinnedImageDigest
+// (or REALMKEEP_ANSIBLE_IMAGE_DIGEST if set in the environment).
 func NewDisposableRunner() *DisposableRunner {
+	digest := strings.TrimSpace(os.Getenv("REALMKEEP_ANSIBLE_IMAGE_DIGEST"))
+	if digest == "" {
+		digest = DefaultPinnedImageDigest
+	}
 	return &DisposableRunner{
-		PinnedImageDigest: DefaultPinnedImageDigest,
+		PinnedImageDigest: digest,
 	}
 }
 
