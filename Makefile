@@ -1,0 +1,55 @@
+SHELL := /bin/bash
+GO ?= go
+BIN_DIR := bin
+DEV_DATA_DIR ?= $(CURDIR)/.dev-data
+LISTEN_ADDR ?= 127.0.0.1:8080
+
+.PHONY: help build build-dummy dev dev-dummy dummy-image test-unit tidy fmt vet clean
+
+help:
+	@echo "realmkeep targets:"
+	@echo "  make test-unit    Run fast unit tests with race detector"
+	@echo "  make dev          Run realmkeep daemon locally against $(DEV_DATA_DIR)"
+	@echo "  make dev-dummy    Run dummy-game simulator locally on :8212"
+	@echo "  make build        Build $(BIN_DIR)/realmkeep and $(BIN_DIR)/dummy-game"
+	@echo "  make dummy-image  Build realmkeep/dummy-game:dev container image"
+	@echo "  make vet          Run go vet across all packages"
+	@echo "  make fmt          Format Go source files"
+	@echo "  make clean        Remove build outputs and local dev data"
+
+build:
+	@mkdir -p $(BIN_DIR)
+	CGO_ENABLED=0 $(GO) build -trimpath -o $(BIN_DIR)/realmkeep ./cmd/realmkeep
+	CGO_ENABLED=0 $(GO) build -trimpath -o $(BIN_DIR)/dummy-game ./dev/dummy-game
+
+build-dummy:
+	@mkdir -p $(BIN_DIR)
+	CGO_ENABLED=0 $(GO) build -trimpath -ldflags="-s -w" -o $(BIN_DIR)/dummy-game ./dev/dummy-game
+
+dev:
+	@mkdir -p $(DEV_DATA_DIR)
+	REALMKEEP_DEV=1 REALMKEEP_DATA_DIR=$(DEV_DATA_DIR) REALMKEEP_LISTEN_ADDR=$(LISTEN_ADDR) \
+		$(GO) run ./cmd/realmkeep serve --dev --data-dir $(DEV_DATA_DIR) --db $(DEV_DATA_DIR)/realmkeep.db --listen $(LISTEN_ADDR)
+
+dev-dummy:
+	@mkdir -p $(DEV_DATA_DIR)/dummy-game
+	SIM_DATA_DIR=$(DEV_DATA_DIR)/dummy-game SIM_HTTP_PORT=8212 FAKE_RAM_MB=32 \
+		$(GO) run ./dev/dummy-game
+
+dummy-image:
+	docker build -f dev/dummy-game/Dockerfile -t realmkeep/dummy-game:dev .
+
+test-unit:
+	$(GO) test -race -count=1 ./...
+
+tidy:
+	$(GO) mod tidy
+
+fmt:
+	$(GO) fmt ./...
+
+vet:
+	$(GO) vet ./...
+
+clean:
+	rm -rf $(BIN_DIR) $(DEV_DATA_DIR)

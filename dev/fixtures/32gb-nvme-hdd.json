@@ -1,0 +1,44 @@
+{
+  "hostname": "homelab-tower-32gb",
+  "os_version": "Ubuntu 24.04.1 LTS",
+  "kernel_version": "6.8.0-49-generic",
+  "cpu_model": "AMD Ryzen 5 5600G with Radeon Graphics",
+  "cpu_cores": 12,
+  "ram_total_mb": 32768,
+  "ram_avail_mb": 30200,
+  "swap_total_mb": 4096,
+  "block_devices": [
+    {
+      "name": "nvme0n1",
+      "path": "/dev/nvme0n1",
+      "model": "WD Black SN850X 1TB",
+      "size_bytes": 1000204886016,
+      "rotational": false,
+      "transport": "nvme",
+      "mount_point": "/",
+      "fstype": "ext4",
+      "free_bytes": 820000000000
+    },
+    {
+      "name": "sda",
+      "path": "/dev/sda",
+      "model": "WDC WD40EFZX-68AWUN0",
+      "size_bytes": 4000787030016,
+      "rotational": true,
+      "transport": "sata",
+      "mount_point": "/mnt/hdd",
+      "fstype": "ext4",
+      "free_bytes": 3650000000000
+    }
+  ],
+  "interfaces": [
+    {
+      "name": "enp3s0",
+      "mac": "02:42:ac:11:00:32",
+      "addresses": ["192.168.1.60/24"],
+      "speed_mbps": 2500,
+      "is_up": true
+    }
+  ],
+  "collected_at": "2026-01-01T00:00:00Z"
+}

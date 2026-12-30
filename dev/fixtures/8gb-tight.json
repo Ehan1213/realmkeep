@@ -1,0 +1,33 @@
+{
+  "hostname": "homelab-mini-8gb",
+  "os_version": "Ubuntu 24.04.1 LTS",
+  "kernel_version": "6.8.0-49-generic",
+  "cpu_model": "Intel(R) N100",
+  "cpu_cores": 4,
+  "ram_total_mb": 8192,
+  "ram_avail_mb": 7100,
+  "swap_total_mb": 2048,
+  "block_devices": [
+    {
+      "name": "nvme0n1",
+      "path": "/dev/nvme0n1",
+      "model": "Samsung SSD 980 500GB",
+      "size_bytes": 500107862016,
+      "rotational": false,
+      "transport": "nvme",
+      "mount_point": "/",
+      "fstype": "ext4",
+      "free_bytes": 412316860416
+    }
+  ],
+  "interfaces": [
+    {
+      "name": "enp1s0",
+      "mac": "02:42:ac:11:00:08",
+      "addresses": ["192.168.1.50/24"],
+      "speed_mbps": 1000,
+      "is_up": true
+    }
+  ],
+  "collected_at": "2026-01-01T00:00:00Z"
+}

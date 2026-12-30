@@ -1,0 +1,19 @@
+services:
+  dummy-game:
+    build:
+      context: ..
+      dockerfile: dev/dummy-game/Dockerfile
+    image: realmkeep/dummy-game:dev
+    container_name: realmkeep-dummy-game
+    restart: "no"
+    ports:
+      - "127.0.0.1:8212:8212"
+    environment:
+      SIM_HTTP_PORT: "8212"
+      SIM_GAME_MODE: "all"
+      SIM_SERVER_NAME: "dev-dummy"
+      SIM_APP_ID: "2394010"
+      SIM_BUILD_ID: "1000001"
+      FAKE_RAM_MB: "32"
+    volumes:
+      - ../.dev-data/dummy-game:/data
