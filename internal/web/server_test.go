@@ -1112,6 +1112,52 @@ func TestSettingsDiscordExportImportAndSelfUpdate(t *testing.T) {
 	}
 }
 
+func TestNetworkProvisionFromDashboardAndSSE(t *testing.T) {
+	h := newTestHarness(t)
+	cookie := h.seedCompletedSetup("pw123456")
+
+	// Dashboard exposes the Run Host Hardening button pointing at /network/provision.
+	reqDash := httptest.NewRequest(http.MethodGet, "/", nil)
+	reqDash.AddCookie(cookie)
+	recDash := httptest.NewRecorder()
+	h.srv.Handler().ServeHTTP(recDash, reqDash)
+	if recDash.Code != http.StatusOK || !strings.Contains(recDash.Body.String(), `action="/network/provision"`) {
+		t.Fatalf("expected dashboard to expose /network/provision button, status=%d", recDash.Code)
+	}
+
+	// Trigger host hardening from /network/provision.
+	reqProv := httptest.NewRequest(http.MethodPost, "/network/provision", nil)
+	reqProv.AddCookie(cookie)
+	recProv := httptest.NewRecorder()
+	h.srv.Handler().ServeHTTP(recProv, reqProv)
+	if recProv.Code != http.StatusSeeOther {
+		t.Fatalf("expected 303 from /network/provision, got %d", recProv.Code)
+	}
+	loc := recProv.Header().Get("Location")
+	if !strings.HasPrefix(loc, "/network?run=") {
+		t.Fatalf("expected redirect to /network?run=..., got %q", loc)
+	}
+	runID := strings.TrimPrefix(loc, "/network?run=")
+
+	// Verify /network?run=<id> renders the provisioning output.
+	reqNet := httptest.NewRequest(http.MethodGet, loc, nil)
+	reqNet.AddCookie(cookie)
+	recNet := httptest.NewRecorder()
+	h.srv.Handler().ServeHTTP(recNet, reqNet)
+	if recNet.Code != http.StatusOK || !strings.Contains(recNet.Body.String(), "Provisioning completed") {
+		t.Fatalf("expected /network?run=... to render provisioning output, status=%d", recNet.Code)
+	}
+
+	// Verify SSE stream endpoint replays output and closes cleanly with done event.
+	reqSSE := httptest.NewRequest(http.MethodGet, "/network/provision/stream?run="+runID, nil)
+	reqSSE.AddCookie(cookie)
+	recSSE := httptest.NewRecorder()
+	h.srv.Handler().ServeHTTP(recSSE, reqSSE)
+	if recSSE.Code != http.StatusOK || !strings.Contains(recSSE.Body.String(), "event: done") {
+		t.Fatalf("expected 200 SSE stream with done event, status=%d body=%s", recSSE.Code, recSSE.Body.String())
+	}
+}
+
 func buildZipBytes(t *testing.T, files map[string]string) []byte {
 	t.Helper()
 	var buf bytes.Buffer

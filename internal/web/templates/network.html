@@ -76,4 +76,25 @@
   </table>
   {{end}}
 </div>
+
+<div class="card">
+  <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:0.5rem;">
+    <div>
+      <h3 style="margin:0;">Host Hardening &amp; Provisioning</h3>
+      <p class="muted" style="margin:0.25rem 0 0;">Apply or re-run UFW, <code>DOCKER-USER</code> isolation, Docker log rotation, and storage permissions via disposable loopback Ansible.</p>
+    </div>
+    <form class="inline" method="post" action="/network/provision">
+      <button class="btn primary" type="submit">Run Host Hardening</button>
+    </form>
+  </div>
+  {{if and .ProvisionRunID (not .ProvisionDone)}}
+  <div style="margin-top: 1rem;">
+    <pre class="logbox" data-sse-provision="/network/provision/stream?run={{.ProvisionRunID}}"></pre>
+  </div>
+  {{else if .ProvisionOutput}}
+  <div style="margin-top: 1rem;">
+    <pre class="logbox">{{.ProvisionOutput}}</pre>
+  </div>
+  {{end}}
+</div>
 {{end}}

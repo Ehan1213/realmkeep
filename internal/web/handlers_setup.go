@@ -301,8 +301,7 @@ func (s *Server) handleSetupPost(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func (s *Server) handleSetupProvisionPost(w http.ResponseWriter, r *http.Request) {
-	ctx := r.Context()
+func (s *Server) startProvisionRun(ctx context.Context) (string, *provisionStream) {
 	hostID := s.targetHostID(ctx)
 	if _, err := s.resolveHost(ctx); errors.Is(err, core.ErrNotFound) {
 		_ = s.svc.RegisterHost(ctx, webActor(), &core.Host{
@@ -334,6 +333,11 @@ func (s *Server) handleSetupProvisionPost(w http.ResponseWriter, r *http.Request
 			err = fmt.Errorf("provisioning finished with %d failure(s)", res.Failed)
 		} else if err == nil && res != nil {
 			_, _ = fmt.Fprintf(ps, "Provisioning completed: changed=%d failed=%d", res.Changed, res.Failed)
+			if rep, docErr := s.svc.RunDoctor(provCtx, webActor(), hostID); docErr == nil && rep != nil {
+				s.mu.Lock()
+				s.lastDoctor = rep
+				s.mu.Unlock()
+			}
 		}
 		ps.finish(err)
 	}()
@@ -342,6 +346,11 @@ func (s *Server) handleSetupProvisionPost(w http.ResponseWriter, r *http.Request
 	case <-doneCh:
 	case <-time.After(150 * time.Millisecond):
 	}
+	return runID, ps
+}
+
+func (s *Server) handleSetupProvisionPost(w http.ResponseWriter, r *http.Request) {
+	runID, ps := s.startProvisionRun(r.Context())
 
 	if wantsJSON(r) {
 		lines, done, errMsg, _ := ps.snapshot()

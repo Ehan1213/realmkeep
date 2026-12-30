@@ -152,6 +152,8 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("GET /network", s.handleNetworkGet)
 	s.mux.HandleFunc("POST /network/doctor", s.handleNetworkDoctorPost)
 	s.mux.HandleFunc("POST /network/probe", s.handleNetworkProbePost)
+	s.mux.HandleFunc("POST /network/provision", s.handleNetworkProvisionPost)
+	s.mux.HandleFunc("GET /network/provision/stream", s.handleSetupProvisionStream)
 
 	s.mux.HandleFunc("GET /settings", s.handleSettingsGet)
 	s.mux.HandleFunc("POST /settings", s.handleSettingsPost)

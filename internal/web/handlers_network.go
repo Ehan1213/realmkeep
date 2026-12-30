@@ -18,10 +18,13 @@ type portRowView struct {
 
 type networkPageData struct {
 	basePageData
-	Ports          []portRowView
-	DoctorReport   *core.DoctorReport
-	ProbeResult    string
-	ProbeReachable bool
+	Ports           []portRowView
+	DoctorReport    *core.DoctorReport
+	ProbeResult     string
+	ProbeReachable  bool
+	ProvisionRunID  string
+	ProvisionDone   bool
+	ProvisionOutput string
 }
 
 func (s *Server) handleNetworkGet(w http.ResponseWriter, r *http.Request) {
@@ -38,6 +41,15 @@ func (s *Server) buildNetworkData(r *http.Request) networkPageData {
 	s.mu.RLock()
 	data.DoctorReport = s.lastDoctor
 	s.mu.RUnlock()
+
+	if runID := strings.TrimSpace(r.URL.Query().Get("run")); runID != "" {
+		data.ProvisionRunID = runID
+		if ps := s.getProvisionStream(runID); ps != nil {
+			lines, done, _, _ := ps.snapshot()
+			data.ProvisionDone = done
+			data.ProvisionOutput = strings.Join(lines, "\n")
+		}
+	}
 
 	hostID := s.targetHostID(ctx)
 	instances, _ := s.svc.ListInstances(ctx, hostID)
@@ -164,4 +176,21 @@ func (s *Server) handleNetworkProbePost(w http.ResponseWriter, r *http.Request) 
 		data.ProbeResult = fmt.Sprintf("Port %d/%s on %s is unreachable.", port, proto, host)
 	}
 	s.render(w, http.StatusOK, "network.html", data)
+}
+
+func (s *Server) handleNetworkProvisionPost(w http.ResponseWriter, r *http.Request) {
+	runID, ps := s.startProvisionRun(r.Context())
+
+	if wantsJSON(r) {
+		lines, done, errMsg, _ := ps.snapshot()
+		writeJSON(w, http.StatusOK, map[string]any{
+			"run_id": runID,
+			"done":   done,
+			"error":  errMsg,
+			"lines":  lines,
+		})
+		return
+	}
+
+	http.Redirect(w, r, "/network?run="+runID, http.StatusSeeOther)
 }
