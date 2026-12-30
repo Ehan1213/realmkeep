@@ -95,6 +95,18 @@ func TestValidateConfig(t *testing.T) {
 	if err := reg.ValidateConfig("minecraft", map[string]string{"TYPE": "PAPER", "MAX_PLAYERS": "20", "EULA": "TRUE"}); err != nil {
 		t.Fatalf("minecraft valid config: unexpected error = %v", err)
 	}
+	if err := reg.ValidateConfig("minecraft", map[string]string{"EULA": "true"}); err != nil {
+		t.Fatalf("minecraft lowercase true EULA: unexpected error = %v", err)
+	}
+	if err := reg.ValidateConfig("minecraft", map[string]string{"EULA": "false"}); !errors.Is(err, core.ErrInvalidInput) {
+		t.Fatalf("minecraft EULA=false: got %v, want ErrInvalidInput", err)
+	}
+	if err := reg.ValidateConfig("minecraft", map[string]string{"EULA": "FALSE"}); !errors.Is(err, core.ErrInvalidInput) {
+		t.Fatalf("minecraft EULA=FALSE: got %v, want ErrInvalidInput", err)
+	}
+	if err := reg.ValidateConfig("minecraft", map[string]string{"EULA": "0"}); !errors.Is(err, core.ErrInvalidInput) {
+		t.Fatalf("minecraft EULA=0: got %v, want ErrInvalidInput", err)
+	}
 	if err := reg.ValidateConfig("minecraft", map[string]string{"TYPE": "SPIGOT"}); !errors.Is(err, core.ErrInvalidInput) {
 		t.Fatalf("minecraft invalid enum: got %v, want ErrInvalidInput", err)
 	}
@@ -140,12 +152,19 @@ func TestRenderComposeSecurityAndResourceInvariants(t *testing.T) {
 		},
 		{
 			id:         "dragonwilds",
-			wantVolume: "/srv/realmkeep/games/dw-1/data:/data",
+			wantVolume: "/srv/realmkeep/games/dw-1/data:/home/steam/rsdw-dedicated",
 			ports: []core.PortAllocation{
 				{Purpose: "game", Protocol: "udp", HostPort: 7777, ContainerPort: 7777, BindAddr: "0.0.0.0", ExactPortMatch: true},
 				{Purpose: "query", Protocol: "udp", HostPort: 8888, ContainerPort: 8888, BindAddr: "0.0.0.0", ExactPortMatch: true},
 			},
-			cfg: map[string]string{"OWNER_ID": "76561198000000001"},
+			cfg: map[string]string{
+				"OWNER_ID":            "0002a1b2c3d4e5f6a7b8c9d0e1f2a3b4",
+				"SERVER_NAME":         "Ashenfall",
+				"SERVER_PASSWORD":     "dw-pass",
+				"RSDW_ADMIN_PASSWORD": "dw-admin",
+				"DefaultWorldName":    "Gielinor",
+				"MAX_PLAYERS":         "8",
+			},
 		},
 		{
 			id:         "dummy",
@@ -215,11 +234,60 @@ func TestRenderComposeSecurityAndResourceInvariants(t *testing.T) {
 				t.Errorf("volumes = %v, want %q", svc.Volumes, tc.wantVolume)
 			}
 
-			if tc.id == "minecraft" && !containsString(svc.Ports, "127.0.0.1:25575:25575/tcp") {
-				t.Errorf("expected loopback RCON port in %v", svc.Ports)
+			if tc.id == "minecraft" {
+				if !containsString(svc.Ports, "127.0.0.1:25575:25575/tcp") {
+					t.Errorf("expected loopback RCON port in %v", svc.Ports)
+				}
+				if svc.Environment["MEMORY"] != "3G" {
+					t.Errorf("minecraft default MEMORY = %q, want 3G", svc.Environment["MEMORY"])
+				}
 			}
-			if tc.id == "palworld" && !containsString(svc.Ports, "127.0.0.1:8212:8212/tcp") {
-				t.Errorf("expected loopback REST port in %v", svc.Ports)
+			if tc.id == "palworld" {
+				if !containsString(svc.Ports, "127.0.0.1:8212:8212/tcp") {
+					t.Errorf("expected loopback REST port in %v", svc.Ports)
+				}
+				if svc.Environment["PLAYERS"] != "16" {
+					t.Errorf("palworld PLAYERS = %q, want 16", svc.Environment["PLAYERS"])
+				}
+				if _, exists := svc.Environment["MAX_PLAYERS"]; exists {
+					t.Errorf("palworld should map MAX_PLAYERS to PLAYERS, not emit MAX_PLAYERS")
+				}
+				if svc.Environment["AUTO_REBOOT_ENABLED"] != "false" {
+					t.Errorf("palworld AUTO_REBOOT_ENABLED = %q, want false", svc.Environment["AUTO_REBOOT_ENABLED"])
+				}
+				if _, exists := svc.Environment["PERIODIC_RESTART_ENABLED"]; exists {
+					t.Errorf("palworld should map PERIODIC_RESTART_ENABLED to AUTO_REBOOT_ENABLED")
+				}
+				if svc.Environment["BACKUP_ENABLED"] != "false" {
+					t.Errorf("palworld BACKUP_ENABLED = %q, want false", svc.Environment["BACKUP_ENABLED"])
+				}
+				if svc.Environment["PORT"] != "8211" || svc.Environment["QUERY_PORT"] != "27015" {
+					t.Errorf("palworld PORT/QUERY_PORT = %q/%q, want 8211/27015", svc.Environment["PORT"], svc.Environment["QUERY_PORT"])
+				}
+				if svc.Environment["REST_API_ENABLED"] != "true" || svc.Environment["REST_API_PORT"] != "8212" {
+					t.Errorf("palworld REST_API_ENABLED/REST_API_PORT = %q/%q, want true/8212", svc.Environment["REST_API_ENABLED"], svc.Environment["REST_API_PORT"])
+				}
+			}
+			if tc.id == "dragonwilds" {
+				wantEnv := map[string]string{
+					"RSDW_OWNER_ID":       "0002a1b2c3d4e5f6a7b8c9d0e1f2a3b4",
+					"RSDW_SERVER_NAME":    "Ashenfall",
+					"RSDW_PASSWORD":       "dw-pass",
+					"RSDW_ADMIN_PASSWORD": "dw-admin",
+					"RSDW_WORLD_NAME":     "Gielinor",
+					"RSDW_PORT":           "7777",
+					"RSDW_BEACON_PORT":    "8888",
+				}
+				for k, want := range wantEnv {
+					if svc.Environment[k] != want {
+						t.Errorf("dragonwilds env %s = %q, want %q", k, svc.Environment[k], want)
+					}
+				}
+				for _, forbidden := range []string{"OWNER_ID", "SERVER_NAME", "SERVER_PASSWORD", "DefaultWorldName", "MAX_PLAYERS"} {
+					if _, exists := svc.Environment[forbidden]; exists {
+						t.Errorf("dragonwilds should not emit unrecognized env var %q", forbidden)
+					}
+				}
 			}
 			if tc.id == "dummy" {
 				for k, want := range tc.cfg {
@@ -362,5 +430,66 @@ func TestRAMInsufficientErrorContract(t *testing.T) {
 	msg := err.Error()
 	if !strings.Contains(msg, "mc-main") || !strings.Contains(msg, "6144") {
 		t.Fatalf("unexpected Error() message: %q", msg)
+	}
+}
+
+func TestRenderComposePinnedDigestAndMinecraftFixes(t *testing.T) {
+	reg, err := NewRegistry()
+	if err != nil {
+		t.Fatalf("NewRegistry() error = %v", err)
+	}
+
+	mc, err := reg.GetGame("minecraft")
+	if err != nil {
+		t.Fatalf("GetGame(minecraft) error = %v", err)
+	}
+	if !containsString(mc.PreBackupHooks, "rcon-cli save-all flush") {
+		t.Fatalf("expected minecraft pre_backup_hooks to contain 'rcon-cli save-all flush', got %v", mc.PreBackupHooks)
+	}
+
+	pinned := "itzg/minecraft-server@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+	rendered, err := reg.RenderCompose("minecraft", core.ComposeRenderParams{
+		Instance: core.Instance{
+			Slug:        "mc-pin",
+			DataDir:     "/srv/realmkeep/games/mc-pin/data",
+			Image:       "itzg/minecraft-server:latest",
+			ImageDigest: pinned,
+		},
+		Config: map[string]string{"EULA": "true"},
+	})
+	if err != nil {
+		t.Fatalf("RenderCompose(pinned) error = %v", err)
+	}
+	var doc composeDoc
+	if err := yaml.Unmarshal(rendered, &doc); err != nil {
+		t.Fatalf("unmarshal compose: %v", err)
+	}
+	svc := doc.Services["mc-pin"]
+	if svc.Image != pinned {
+		t.Fatalf("rendered image = %q, want pinned digest %q", svc.Image, pinned)
+	}
+	if svc.Environment["EULA"] != "TRUE" {
+		t.Fatalf("normalized EULA = %q, want TRUE", svc.Environment["EULA"])
+	}
+
+	// Local bare sha256:... image IDs must NOT replace the configured image tag.
+	renderedBare, err := reg.RenderCompose("minecraft", core.ComposeRenderParams{
+		Instance: core.Instance{
+			Slug:        "mc-bare",
+			DataDir:     "/srv/realmkeep/games/mc-bare/data",
+			Image:       "itzg/minecraft-server:latest",
+			ImageDigest: "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+		},
+		Config: map[string]string{"EULA": "TRUE"},
+	})
+	if err != nil {
+		t.Fatalf("RenderCompose(bare digest) error = %v", err)
+	}
+	var docBare composeDoc
+	if err := yaml.Unmarshal(renderedBare, &docBare); err != nil {
+		t.Fatalf("unmarshal bare compose: %v", err)
+	}
+	if docBare.Services["mc-bare"].Image != "itzg/minecraft-server:latest" {
+		t.Fatalf("bare sha256 should not override image; got %q", docBare.Services["mc-bare"].Image)
 	}
 }

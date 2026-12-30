@@ -830,7 +830,7 @@ func TestInstanceDeployConfigWorldModAndPlayerOverride(t *testing.T) {
 	if recWorldOK.Code != http.StatusSeeOther {
 		t.Fatalf("expected 303 on valid world import, got %d (%s)", recWorldOK.Code, recWorldOK.Body.String())
 	}
-	extracted, err := os.ReadFile(filepath.Join(inst.DataDir, "world", "coolworld", "level.dat"))
+	extracted, err := os.ReadFile(filepath.Join(inst.DataDir, "world", "level.dat"))
 	if err != nil || string(extracted) != "NBT-WORLD-DATA" {
 		t.Fatalf("expected extracted level.dat, got %q err=%v", string(extracted), err)
 	}

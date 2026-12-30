@@ -72,7 +72,16 @@ func TestTranslatorAllCodes(t *testing.T) {
 			oomKilled: false,
 			logTail:   []string{"FATAL: OWNER_ID is required to start RuneScape: Dragonwilds"},
 			wantCode:  "MISSING_OWNER_ID",
-			wantSub:   "Dragonwilds",
+			wantSub:   "EOS",
+		},
+		{
+			name:      "missing_rsdw_owner_id_dragonwilds",
+			gameID:    "dragonwilds",
+			exitCode:  1,
+			oomKilled: false,
+			logTail:   []string{"ERROR: RSDW_OWNER_ID environment variable must be set"},
+			wantCode:  "MISSING_OWNER_ID",
+			wantSub:   "RSDW_OWNER_ID",
 		},
 		{
 			name:      "eula_not_accepted_minecraft",

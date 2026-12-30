@@ -47,12 +47,12 @@ func (t *Translator) Diagnose(gameID string, exitCode int, oomKilled bool, logTa
 	}
 
 	// 2. MISSING_OWNER_ID
-	if containsAny(joined, "owner_id") {
+	if containsAny(joined, "owner_id", "rsdw_owner_id") {
 		summary := "The server failed to start because the required OWNER_ID setting is missing or empty."
 		suggestion := "Set a valid OWNER_ID in the instance configuration and restart the server."
 		if strings.EqualFold(strings.TrimSpace(gameID), "dragonwilds") {
-			summary = "The RuneScape: Dragonwilds server failed to start because the required OWNER_ID setting is missing."
-			suggestion = "Enter your SteamID64 / owner ID in the OWNER_ID configuration field and restart the server."
+			summary = "The RuneScape: Dragonwilds server failed to start because the required OWNER_ID (RSDW_OWNER_ID) setting is missing."
+			suggestion = "Enter your Epic Online Services (EOS) Player ID in the OWNER_ID (RSDW_OWNER_ID) configuration field and restart the server."
 		}
 		return &core.CrashDiagnosis{
 			Code:       "MISSING_OWNER_ID",

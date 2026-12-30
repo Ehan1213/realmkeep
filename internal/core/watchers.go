@@ -56,12 +56,13 @@ func (s *Service) CheckUpdates(ctx context.Context, hostID string) ([]InstanceUp
 		if inst.GameID == "minecraft" {
 			channel = firstNonEmpty(cfg["TYPE"], env["TYPE"], "PAPER")
 		}
+		currentVersion := strings.TrimSpace(firstNonEmpty(inst.CurrentVersion, cfg["VERSION"], env["VERSION"]))
 
 		status, err := s.deps.UpdateChecker.CheckUpdate(ctx, UpdateTarget{
 			InstanceID:     inst.ID,
 			GameID:         inst.GameID,
 			DataDir:        inst.DataDir,
-			CurrentVersion: inst.CurrentVersion,
+			CurrentVersion: currentVersion,
 			SteamAppID:     steamAppID,
 			Channel:        channel,
 		})
@@ -77,6 +78,9 @@ func (s *Service) CheckUpdates(ctx context.Context, hostID string) ([]InstanceUp
 			continue
 		}
 		wasAvailable := fresh.UpdateAvailable
+		if fresh.CurrentVersion == "" && status.CurrentVersion != "" {
+			fresh.CurrentVersion = status.CurrentVersion
+		}
 		fresh.AvailableVersion = status.LatestVersion
 		fresh.UpdateAvailable = status.UpdateAvailable
 		updErr := s.deps.Store.UpdateInstance(ctx, fresh)

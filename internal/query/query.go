@@ -14,11 +14,12 @@ type Router struct {
 	LogTracker *DragonwildsLogTracker
 }
 
-// Compile-time checks that Router satisfies QueryClient, LogIngestor, and ManualPlayerOverride.
+// Compile-time checks that Router satisfies QueryClient, LogIngestor, ManualPlayerOverride, and PlayerTrackerResetter.
 var (
-	_ core.QueryClient          = (*Router)(nil)
-	_ core.LogIngestor          = (*Router)(nil)
-	_ core.ManualPlayerOverride = (*Router)(nil)
+	_ core.QueryClient           = (*Router)(nil)
+	_ core.LogIngestor           = (*Router)(nil)
+	_ core.ManualPlayerOverride  = (*Router)(nil)
+	_ core.PlayerTrackerResetter = (*Router)(nil)
 )
 
 // NewRouter constructs a Router pre-wired with adapters for all catalog games.
@@ -86,5 +87,19 @@ func (r *Router) ClearManualCount(instanceID string) {
 	}
 	if ov, ok := r.Adapters["dragonwilds"].(core.ManualPlayerOverride); ok && ov != nil {
 		ov.ClearManualCount(instanceID)
+	}
+}
+
+// Reset clears tracked log-parser player state for an instance.
+func (r *Router) Reset(instanceID string) {
+	if r == nil {
+		return
+	}
+	if r.LogTracker != nil {
+		r.LogTracker.Reset(instanceID)
+		return
+	}
+	if rs, ok := r.Adapters["dragonwilds"].(core.PlayerTrackerResetter); ok && rs != nil {
+		rs.Reset(instanceID)
 	}
 }

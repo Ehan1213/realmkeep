@@ -1,6 +1,6 @@
 id: dragonwilds
 name: "RuneScape: Dragonwilds"
-description: "Dedicated RuneScape: Dragonwilds server requiring OWNER_ID and exact 1:1 UDP port mappings."
+description: "Dedicated RuneScape: Dragonwilds server requiring an EOS Player ID (OWNER_ID) and exact 1:1 UDP port mappings."
 image: ghcr.io/runescape/rsdw-dedicated:latest
 steam_app_id: "4019830"
 query_mode: log-parser
@@ -27,30 +27,37 @@ ports:
     exact_port_match: true
 config_schema:
   - key: OWNER_ID
-    label: Owner ID
+    label: Owner ID (EOS Player ID)
     type: string
     required: true
-    help: Required platform/Steam Owner ID for Dragonwilds dedicated server startup.
-    env_var: OWNER_ID
+    help: "Required Epic Online Services (EOS) Player ID for RuneScape: Dragonwilds dedicated server startup."
+    env_var: RSDW_OWNER_ID
   - key: SERVER_NAME
     label: Server Name
     type: string
     default: Realmkeep Dragonwilds
-    env_var: SERVER_NAME
+    env_var: RSDW_SERVER_NAME
   - key: SERVER_PASSWORD
     label: Server Password
     type: password
-    env_var: SERVER_PASSWORD
+    env_var: RSDW_PASSWORD
+  - key: RSDW_ADMIN_PASSWORD
+    label: Admin Password
+    type: password
+    help: "Optional admin password for RuneScape: Dragonwilds server administration."
+    env_var: RSDW_ADMIN_PASSWORD
+    advanced: true
   - key: MAX_PLAYERS
     label: Max Players
     type: int
     default: "8"
-    env_var: MAX_PLAYERS
+    help: Informational player capacity used for RAM estimation.
+    env_var: "-"
   - key: DefaultWorldName
     label: Default World Name
     type: string
     default: RealmWorld
-    env_var: DefaultWorldName
+    env_var: RSDW_WORLD_NAME
 save_import:
   required_extensions:
     - .sav

@@ -51,8 +51,8 @@ config_schema:
   - key: MEMORY
     label: JVM Heap Memory
     type: string
-    default: 4G
-    help: JVM heap limit passed to itzg/minecraft-server (e.g. 4G).
+    default: 3G
+    help: JVM heap limit passed to itzg/minecraft-server (e.g. 3G; leave ~25% headroom below container RAM limit).
     env_var: MEMORY
   - key: ENABLE_AUTOPAUSE
     label: Enable Autopause
@@ -89,7 +89,7 @@ config_schema:
     advanced: true
 pre_backup_hooks:
   - rcon-cli save-off
-  - rcon-cli save-all
+  - rcon-cli save-all flush
 post_backup_hooks:
   - rcon-cli save-on
 save_import:

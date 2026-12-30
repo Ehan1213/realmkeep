@@ -141,6 +141,9 @@ func (s *Service) UpdateInstanceConfig(ctx context.Context, actor Actor, instanc
 			}
 			cur.EnvJSON = raw
 		}
+		if v := strings.TrimSpace(firstNonEmpty(cfg["VERSION"], env["VERSION"])); v != "" {
+			cur.CurrentVersion = v
+		}
 		return nil
 	})
 }
@@ -319,6 +322,8 @@ func (s *Service) ImportWorld(ctx context.Context, actor Actor, instanceID, file
 		return nil, valRes, err
 	}
 
+	stripPrefix := detectSingleLeadingDir(paths)
+
 	mu := s.hostLock(initial.HostID)
 	mu.Lock()
 	defer mu.Unlock()
@@ -329,9 +334,19 @@ func (s *Service) ImportWorld(ctx context.Context, actor Actor, instanceID, file
 	}
 
 	updatedInst, err := s.applyChangeWithRollbackLocked(ctx, actor, inst, BackupKindPreMod, "pre-world", "instance.world_import", func(cur *Instance) error {
-		targetDir := filepath.Join(cur.DataDir, filepath.FromSlash(manifest.SaveImport.TargetSubdir))
-		if err := os.MkdirAll(targetDir, 0o755); err != nil {
-			return fmt.Errorf("create target world dir: %w", err)
+		cleanDataDir, err := filepath.Abs(filepath.Clean(cur.DataDir))
+		if err != nil {
+			return fmt.Errorf("resolve data dir: %w", err)
+		}
+		targetDir := filepath.Join(cleanDataDir, filepath.FromSlash(manifest.SaveImport.TargetSubdir))
+		if err := ensureOwnedDirHierarchy(cleanDataDir, targetDir, s.chown); err != nil {
+			return fmt.Errorf("prepare target world dir: %w", err)
+		}
+		if err := rejectSymlinksInDir(targetDir); err != nil {
+			return err
+		}
+		if err := cleanDirContents(targetDir); err != nil {
+			return fmt.Errorf("clean target world dir: %w", err)
 		}
 		if err := s.chown(targetDir, 1000, 1000); err != nil {
 			return fmt.Errorf("chown target world dir: %w", err)
@@ -339,27 +354,61 @@ func (s *Service) ImportWorld(ctx context.Context, actor Actor, instanceID, file
 
 		switch archiveKind {
 		case ".zip":
-			if err := extractZipArchive(tmpArchivePath, targetDir, maxDecompressBytes, s.chown); err != nil {
+			if err := extractZipArchive(tmpArchivePath, targetDir, stripPrefix, maxDecompressBytes, s.chown); err != nil {
 				return err
 			}
 		case ".tar.gz":
-			if err := extractTarGzArchive(tmpArchivePath, targetDir, maxDecompressBytes, s.chown); err != nil {
+			if err := extractTarGzArchive(tmpArchivePath, targetDir, stripPrefix, maxDecompressBytes, s.chown); err != nil {
 				return err
 			}
 		case ".tar.zst":
-			if err := copyDirContents(zstStagingDir, targetDir, s.chown); err != nil {
+			srcDir := zstStagingDir
+			if stripPrefix != "" {
+				srcDir = filepath.Join(zstStagingDir, filepath.FromSlash(stripPrefix))
+			}
+			if err := copyDirContents(srcDir, targetDir, s.chown); err != nil {
 				return err
 			}
 		}
 
-		if valRes.DetectedWorld != "" && manifest.SaveImport.WorldNameConfigKey != "" {
-			cfgMap := parseStringMap(cur.ConfigJSON)
-			cfgMap[manifest.SaveImport.WorldNameConfigKey] = valRes.DetectedWorld
-			raw, err := marshalStringMap(cfgMap)
-			if err != nil {
-				return err
+		switch cur.GameID {
+		case "minecraft":
+			if manifest.SaveImport.WorldNameConfigKey != "" {
+				cfgMap := parseStringMap(cur.ConfigJSON)
+				cfgMap[manifest.SaveImport.WorldNameConfigKey] = filepath.Base(targetDir)
+				raw, err := marshalStringMap(cfgMap)
+				if err != nil {
+					return err
+				}
+				cur.ConfigJSON = raw
 			}
-			cur.ConfigJSON = raw
+		case "palworld":
+			worldName := filepath.Base(targetDir)
+			if worldName == "" || worldName == "." || worldName == string(filepath.Separator) {
+				worldName = "ImportedWorld"
+			}
+			if manifest.SaveImport.WorldNameConfigKey != "" {
+				cfgMap := parseStringMap(cur.ConfigJSON)
+				cfgMap[manifest.SaveImport.WorldNameConfigKey] = worldName
+				raw, err := marshalStringMap(cfgMap)
+				if err != nil {
+					return err
+				}
+				cur.ConfigJSON = raw
+			}
+			if err := updatePalworldDedicatedServerName(cleanDataDir, worldName, s.chown); err != nil {
+				return fmt.Errorf("update palworld GameUserSettings.ini: %w", err)
+			}
+		default:
+			if valRes.DetectedWorld != "" && manifest.SaveImport.WorldNameConfigKey != "" {
+				cfgMap := parseStringMap(cur.ConfigJSON)
+				cfgMap[manifest.SaveImport.WorldNameConfigKey] = valRes.DetectedWorld
+				raw, err := marshalStringMap(cfgMap)
+				if err != nil {
+					return err
+				}
+				cur.ConfigJSON = raw
+			}
 		}
 		return nil
 	})
@@ -381,12 +430,22 @@ func (s *Service) applyChangeWithRollbackLocked(
 	wasStopped := false
 
 	s.stopLogTailer(inst.ID)
+	s.resetPlayerTracker(inst.ID)
 	if inst.Status == StatusRunning || inst.Status == StatusStarting {
-		s.runPreBackupHooks(ctx, inst)
+		preHooksRan := s.runPreBackupHooks(ctx, inst)
+		stopped := false
+		if preHooksRan {
+			defer func() {
+				if !stopped {
+					s.runPostBackupHooks(ctx, inst)
+				}
+			}()
+		}
 		if err := s.docker().Stop(ctx, inst.ID, defaultStopTimeout); err != nil && !errors.Is(err, ErrNotFound) {
 			_ = s.RecordAudit(ctx, actor, inst.HostID, inst.ID, auditAction, "instance", inst.ID, "error", err.Error(), nil)
 			return inst, err
 		}
+		stopped = true
 		wasStopped = true
 		inst.Status = StatusStopped
 		inst.DesiredState = "stopped"
@@ -814,7 +873,7 @@ func inspectZipArchive(archivePath string, maxBytes int64) ([]string, error) {
 	return paths, nil
 }
 
-func extractZipArchive(archivePath, targetDir string, maxBytes int64, chownFn func(string, int, int) error) error {
+func extractZipArchive(archivePath, targetDir, stripPrefix string, maxBytes int64, chownFn func(string, int, int) error) error {
 	zr, err := zip.OpenReader(archivePath)
 	if err != nil {
 		return fmt.Errorf("%w: invalid zip archive: %v", ErrInvalidInput, err)
@@ -835,7 +894,8 @@ func extractZipArchive(archivePath, targetDir string, maxBytes int64, chownFn fu
 		if f.Mode()&os.ModeSymlink != 0 {
 			return fmt.Errorf("%w: symlink entry %q rejected", ErrInvalidInput, f.Name)
 		}
-		if cleaned == "." {
+		cleaned, skip := stripLeadingDir(cleaned, stripPrefix)
+		if skip || cleaned == "." {
 			continue
 		}
 		dstPath := filepath.Join(cleanTarget, filepath.FromSlash(cleaned))
@@ -936,7 +996,7 @@ func inspectTarGzArchive(archivePath string, maxBytes int64) ([]string, error) {
 	return paths, nil
 }
 
-func extractTarGzArchive(archivePath, targetDir string, maxBytes int64, chownFn func(string, int, int) error) error {
+func extractTarGzArchive(archivePath, targetDir, stripPrefix string, maxBytes int64, chownFn func(string, int, int) error) error {
 	f, err := os.Open(archivePath)
 	if err != nil {
 		return err
@@ -967,7 +1027,8 @@ func extractTarGzArchive(archivePath, targetDir string, maxBytes int64, chownFn 
 		if err != nil {
 			return err
 		}
-		if cleaned == "." {
+		cleaned, skip := stripLeadingDir(cleaned, stripPrefix)
+		if skip || cleaned == "." {
 			continue
 		}
 		dstPath := filepath.Join(cleanTarget, filepath.FromSlash(cleaned))
@@ -1198,4 +1259,148 @@ func (b *boundedReader) Read(p []byte) (int, error) {
 	n, err := b.r.Read(p)
 	b.read += int64(n)
 	return n, err
+}
+
+// detectSingleLeadingDir returns the shared top-level directory prefix if every
+// archive file path is nested inside that single directory (e.g. "myworld/level.dat"),
+// or "" if any file is at the archive root or multiple top-level directories exist.
+func detectSingleLeadingDir(paths []string) string {
+	if len(paths) == 0 {
+		return ""
+	}
+	var prefix string
+	for _, raw := range paths {
+		cleaned := path.Clean(strings.ReplaceAll(strings.TrimSpace(raw), "\\", "/"))
+		cleaned = strings.TrimPrefix(cleaned, "./")
+		if cleaned == "" || cleaned == "." || cleaned == "/" {
+			continue
+		}
+		idx := strings.IndexByte(cleaned, '/')
+		if idx <= 0 {
+			return ""
+		}
+		top := cleaned[:idx]
+		if prefix == "" {
+			prefix = top
+		} else if top != prefix {
+			return ""
+		}
+	}
+	return prefix
+}
+
+func stripLeadingDir(cleaned, stripPrefix string) (string, bool) {
+	if stripPrefix == "" {
+		return cleaned, false
+	}
+	if cleaned == stripPrefix {
+		return "", true
+	}
+	if strings.HasPrefix(cleaned, stripPrefix+"/") {
+		stripped := strings.TrimPrefix(cleaned, stripPrefix+"/")
+		if stripped == "" || stripped == "." {
+			return "", true
+		}
+		return stripped, false
+	}
+	return cleaned, false
+}
+
+func rejectSymlinksInDir(dir string) error {
+	if err := rejectSymlinkPath(dir); err != nil {
+		return err
+	}
+	return filepath.WalkDir(dir, func(p string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			if errors.Is(walkErr, os.ErrNotExist) {
+				return nil
+			}
+			return walkErr
+		}
+		if d.Type()&os.ModeSymlink != 0 {
+			return fmt.Errorf("%w: refusing to overwrite pre-existing symlink %q", ErrInvalidInput, p)
+		}
+		return nil
+	})
+}
+
+func cleanDirContents(dir string) error {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	for _, entry := range entries {
+		if err := os.RemoveAll(filepath.Join(dir, entry.Name())); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// updatePalworldDedicatedServerName updates or creates
+// <dataDir>/Pal/Saved/Config/LinuxServer/GameUserSettings.ini setting
+// DedicatedServerName=<worldName> under [/Script/Pal.PalGameLocalSettings].
+func updatePalworldDedicatedServerName(dataDir, worldName string, chownFn func(string, int, int) error) error {
+	configDir := filepath.Join(dataDir, "Pal", "Saved", "Config", "LinuxServer")
+	if err := ensureOwnedDirHierarchy(dataDir, configDir, chownFn); err != nil {
+		return err
+	}
+	iniPath := filepath.Join(configDir, "GameUserSettings.ini")
+	if err := rejectSymlinkPath(iniPath); err != nil {
+		return err
+	}
+
+	const sectionHeader = "[/Script/Pal.PalGameLocalSettings]"
+	keyLine := "DedicatedServerName=" + worldName
+
+	var out string
+	raw, err := os.ReadFile(iniPath)
+	if err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		out = sectionHeader + "\n" + keyLine + "\n"
+	} else {
+		content := strings.ReplaceAll(string(raw), "\r\n", "\n")
+		lines := strings.Split(content, "\n")
+		replaced := false
+		sectionIdx := -1
+		for i, line := range lines {
+			trimmed := strings.TrimSpace(line)
+			if strings.EqualFold(trimmed, sectionHeader) {
+				sectionIdx = i
+			}
+			if idx := strings.IndexByte(trimmed, '='); idx > 0 && strings.EqualFold(strings.TrimSpace(trimmed[:idx]), "DedicatedServerName") {
+				lines[i] = keyLine
+				replaced = true
+			}
+		}
+		if replaced {
+			out = strings.Join(lines, "\n")
+		} else if sectionIdx >= 0 {
+			updated := make([]string, 0, len(lines)+1)
+			updated = append(updated, lines[:sectionIdx+1]...)
+			updated = append(updated, keyLine)
+			updated = append(updated, lines[sectionIdx+1:]...)
+			out = strings.Join(updated, "\n")
+		} else {
+			trimmed := strings.TrimRight(content, "\n")
+			if trimmed == "" {
+				out = sectionHeader + "\n" + keyLine + "\n"
+			} else {
+				out = trimmed + "\n\n" + sectionHeader + "\n" + keyLine + "\n"
+			}
+		}
+		if !strings.HasSuffix(out, "\n") {
+			out += "\n"
+		}
+	}
+
+	if err := os.WriteFile(iniPath, []byte(out), 0o644); err != nil {
+		return err
+	}
+	return chownFn(iniPath, 1000, 1000)
 }

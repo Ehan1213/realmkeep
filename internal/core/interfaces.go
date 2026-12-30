@@ -268,3 +268,8 @@ type ManualPlayerOverride interface {
 	SetManualCount(instanceID string, count int)
 	ClearManualCount(instanceID string)
 }
+
+// PlayerTrackerResetter clears tracked player state for an instance when stopped, restarted, or evicted.
+type PlayerTrackerResetter interface {
+	Reset(instanceID string)
+}

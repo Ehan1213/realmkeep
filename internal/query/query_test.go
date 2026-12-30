@@ -393,3 +393,150 @@ func TestDragonwildsLogTracker_FormatsDedupAndManualOverride(t *testing.T) {
 		t.Fatalf("expected ErrNotImplemented, got %v", err)
 	}
 }
+
+func TestPalworldClient_MetricsMaxPlayersAndMetaFallback(t *testing.T) {
+	serveMetrics := true
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		user, pass, ok := r.BasicAuth()
+		if !ok || user != "admin" || pass != "realmkeep-admin" {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		switch r.URL.Path {
+		case "/v1/api/players":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"players":[{"name":"PalOne","playerId":"p1","ping":12}]}`))
+		case "/v1/api/info":
+			// Real Palworld /v1/api/info omits maxplayers.
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"version":"v0.4.14","servername":"Real Palworld"}`))
+		case "/v1/api/metrics":
+			if !serveMetrics {
+				http.NotFound(w, r)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"serverfps":60,"currentplayernum":1,"maxplayernum":32}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	u, err := url.Parse(srv.URL)
+	if err != nil {
+		t.Fatalf("parse url: %v", err)
+	}
+	port, _ := strconv.Atoi(u.Port())
+
+	router := NewRouter()
+	st, err := router.QueryPlayers(context.Background(), core.QueryTarget{
+		InstanceID: "pal-metrics",
+		GameID:     "palworld",
+		Address:    u.Hostname(),
+		Port:       port,
+		Password:   "realmkeep-admin",
+		Meta:       map[string]string{"max_players": "16"},
+	})
+	if err != nil {
+		t.Fatalf("QueryPlayers palworld with metrics: %v", err)
+	}
+	if st.Online != 1 || st.Max != 32 {
+		t.Fatalf("expected online=1 max=32 from /v1/api/metrics, got online=%d max=%d", st.Online, st.Max)
+	}
+
+	// When /v1/api/metrics is unavailable, fall back to meta["max_players"].
+	serveMetrics = false
+	stFallback, err := router.QueryPlayers(context.Background(), core.QueryTarget{
+		InstanceID: "pal-metrics",
+		GameID:     "palworld",
+		Address:    u.Hostname(),
+		Port:       port,
+		Password:   "realmkeep-admin",
+		Meta:       map[string]string{"max_players": "16"},
+	})
+	if err != nil {
+		t.Fatalf("QueryPlayers palworld fallback: %v", err)
+	}
+	if stFallback.Online != 1 || stFallback.Max != 16 {
+		t.Fatalf("expected online=1 max=16 from meta fallback, got online=%d max=%d", stFallback.Online, stFallback.Max)
+	}
+}
+
+func TestDragonwildsLogTracker_UE5DisconnectsAndReset(t *testing.T) {
+	router := NewRouter()
+	ctx := context.Background()
+
+	router.IngestLine("dw-ue5", "[2026.01.01-12.00.00:000][1]LogNet: Join succeeded: Alice")
+	router.IngestLine("dw-ue5", "[2026.01.01-12.00.05:000][2]LogNet: Join succeeded: Bob")
+
+	// Actor channel close (ChIndex == 2) must NOT decrement players.
+	router.IngestLine("dw-ue5", "[2026.01.01-12.00.10:000][3]LogNet: UChannel::Close: Sending CloseBunch. ChIndex == 2. Name: [UChannel] ChIndex: 2")
+	st, err := router.QueryPlayers(ctx, core.QueryTarget{InstanceID: "dw-ue5", GameID: "dragonwilds"})
+	if err != nil || st.Online != 2 {
+		t.Fatalf("expected 2 players after non-control ChIndex close, got %+v err=%v", st, err)
+	}
+
+	// Real UE5 user-choice disconnect removes Alice by name.
+	router.IngestLine("dw-ue5", "[2026.01.01-12.01.00:000][4]LogNet: Alice disconnected by user choice")
+	st, err = router.QueryPlayers(ctx, core.QueryTarget{InstanceID: "dw-ue5", GameID: "dragonwilds"})
+	if err != nil || st.Online != 1 || st.Players[0].Name != "Bob" {
+		t.Fatalf("expected 1 player (Bob) after Alice user-choice disconnect, got %+v err=%v", st, err)
+	}
+
+	// Real UE5 control channel CloseBunch (ChIndex == 0) removes remaining player.
+	router.IngestLine("dw-ue5", "[2026.01.01-12.02.00:000][5]LogNet: UChannel::Close: Sending CloseBunch. ChIndex == 0. Name: [UChannel] ChIndex: 0, Closing: 0 [UNetConnection] RemoteAddr: 1.2.3.4:5555")
+	st, err = router.QueryPlayers(ctx, core.QueryTarget{InstanceID: "dw-ue5", GameID: "dragonwilds"})
+	if err != nil || st.Online != 0 {
+		t.Fatalf("expected 0 players after ChIndex 0 CloseBunch, got %+v err=%v", st, err)
+	}
+
+	// Reset clears both tracked players and manual overrides.
+	router.IngestLine("dw-ue5", "LogNet: Join succeeded: Charlie")
+	router.SetManualCount("dw-ue5", 4)
+	router.Reset("dw-ue5")
+	st, err = router.QueryPlayers(ctx, core.QueryTarget{InstanceID: "dw-ue5", GameID: "dragonwilds"})
+	if err != nil || st.Online != 0 || st.Source != "log-parser" {
+		t.Fatalf("expected clean 0 log-parser state after Reset, got %+v err=%v", st, err)
+	}
+}
+
+func TestMinecraftClient_RCONUnrecognizedListOutputReturnsError(t *testing.T) {
+	rconPort, cleanup := startMockRCONServer(t, "mc-pass", "EssentialsX online: [Admin] Steve")
+	defer cleanup()
+
+	client := &MinecraftClient{Timeout: 2 * time.Second}
+	_, err := client.QueryPlayers(context.Background(), core.QueryTarget{
+		InstanceID: "mc-plugin",
+		GameID:     "minecraft",
+		Address:    "127.0.0.1",
+		Password:   "mc-pass",
+		Meta: map[string]string{
+			"rcon_port":   strconv.Itoa(rconPort),
+			"prefer_rcon": "true",
+		},
+	})
+	if err == nil {
+		t.Fatal("expected error for unrecognized minecraft list output instead of silent 0 players")
+	}
+
+	// Colorized standard list output still parses cleanly.
+	rconPort2, cleanup2 := startMockRCONServer(t, "mc-pass", "§aThere are 1 of a max of 20 players online: §fSteve")
+	defer cleanup2()
+	st, err := client.QueryPlayers(context.Background(), core.QueryTarget{
+		InstanceID: "mc-color",
+		GameID:     "minecraft",
+		Address:    "127.0.0.1",
+		Password:   "mc-pass",
+		Meta: map[string]string{
+			"rcon_port":   strconv.Itoa(rconPort2),
+			"prefer_rcon": "true",
+		},
+	})
+	if err != nil {
+		t.Fatalf("expected colorized list output to parse, got err=%v", err)
+	}
+	if st.Online != 1 || st.Max != 20 || len(st.Players) != 1 || st.Players[0].Name != "Steve" {
+		t.Fatalf("unexpected parsed status: %+v", st)
+	}
+}

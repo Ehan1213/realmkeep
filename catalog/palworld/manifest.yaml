@@ -51,7 +51,7 @@ config_schema:
     label: Max Players
     type: int
     default: "16"
-    env_var: MAX_PLAYERS
+    env_var: PLAYERS
   - key: REST_API_ENABLED
     label: Enable REST API
     type: bool
@@ -61,7 +61,7 @@ config_schema:
   - key: BACKUP_ENABLED
     label: Built-in World Backups
     type: bool
-    default: "true"
+    default: "false"
     env_var: BACKUP_ENABLED
   - key: BACKUP_CRON_EXPRESSION
     label: Built-in Backup Cron
@@ -73,7 +73,7 @@ config_schema:
     label: Periodic Restart
     type: bool
     default: "false"
-    env_var: PERIODIC_RESTART_ENABLED
+    env_var: AUTO_REBOOT_ENABLED
   - key: DEDICATED_SERVER_NAME
     label: Dedicated World Folder Name
     type: string

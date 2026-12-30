@@ -17,8 +17,9 @@ import (
 )
 
 var (
-	validSlugRe   = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_.-]*$`)
-	validEnvKeyRe = regexp.MustCompile(`^[a-zA-Z_][a-zA-Z0-9_]*$`)
+	validSlugRe         = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_.-]*$`)
+	validEnvKeyRe       = regexp.MustCompile(`^[a-zA-Z_][a-zA-Z0-9_]*$`)
+	validPinnedDigestRe = regexp.MustCompile(`^[^\s@]+@sha256:[0-9a-fA-F]+$`)
 )
 
 // EnvPair represents a sorted key-value environment entry passed to Compose templates.
@@ -174,6 +175,11 @@ func (r *Registry) ValidateConfig(gameID string, cfg map[string]string) error {
 			if !isValidBool(val) {
 				return fmt.Errorf("%w: config field %q must be a boolean, got %q", core.ErrInvalidInput, field.Key, val)
 			}
+			if strings.EqualFold(strings.TrimSpace(gameID), "minecraft") && strings.EqualFold(field.Key, "EULA") {
+				if !strings.EqualFold(strings.TrimSpace(val), "true") {
+					return fmt.Errorf("%w: Minecraft EULA must be accepted (TRUE), got %q", core.ErrInvalidInput, val)
+				}
+			}
 		case "enum":
 			if len(field.Options) > 0 && !containsString(field.Options, val) {
 				return fmt.Errorf("%w: config field %q must be one of [%s], got %q", core.ErrInvalidInput, field.Key, strings.Join(field.Options, ", "), val)
@@ -224,6 +230,9 @@ func (r *Registry) RenderCompose(gameID string, params core.ComposeRenderParams)
 	image := strings.TrimSpace(params.Instance.Image)
 	if image == "" {
 		image = entry.manifest.Image
+	}
+	if digest := strings.TrimSpace(params.Instance.ImageDigest); isPinnedImageDigest(digest) {
+		image = digest
 	}
 
 	ramReserveMB := params.Instance.RAMReservationMB
@@ -463,9 +472,14 @@ func defaultPortAllocations(specs []core.PortSpec) []core.PortAllocation {
 func buildEnv(m core.GameManifest, cfg, env map[string]string) (map[string]string, []EnvPair, error) {
 	merged := make(map[string]string)
 	keyToEnv := make(map[string]string, len(m.ConfigSchema))
+	skippedKeys := make(map[string]bool)
 
 	for _, f := range m.ConfigSchema {
-		envKey := f.EnvVar
+		envKey := strings.TrimSpace(f.EnvVar)
+		if envKey == "-" {
+			skippedKeys[f.Key] = true
+			continue
+		}
 		if envKey == "" {
 			envKey = f.Key
 		}
@@ -476,6 +490,9 @@ func buildEnv(m core.GameManifest, cfg, env map[string]string) (map[string]strin
 	}
 
 	for k, v := range cfg {
+		if skippedKeys[k] {
+			continue
+		}
 		envKey := k
 		if mapped, ok := keyToEnv[k]; ok {
 			envKey = mapped
@@ -485,6 +502,12 @@ func buildEnv(m core.GameManifest, cfg, env map[string]string) (map[string]strin
 
 	for k, v := range env {
 		merged[k] = v
+	}
+
+	if strings.EqualFold(strings.TrimSpace(m.ID), "minecraft") {
+		if v, ok := merged["EULA"]; ok && strings.EqualFold(strings.TrimSpace(v), "true") {
+			merged["EULA"] = "TRUE"
+		}
 	}
 
 	keys := make([]string, 0, len(merged))
@@ -506,13 +529,17 @@ func buildEnv(m core.GameManifest, cfg, env map[string]string) (map[string]strin
 	return merged, pairs, nil
 }
 
+func isPinnedImageDigest(digest string) bool {
+	return validPinnedDigestRe.MatchString(strings.TrimSpace(digest))
+}
+
 func resolveFieldValue(field core.ConfigField, cfg map[string]string) string {
 	if cfg != nil {
 		if v, ok := cfg[field.Key]; ok {
 			return v
 		}
-		if field.EnvVar != "" {
-			if v, ok := cfg[field.EnvVar]; ok {
+		if envVar := strings.TrimSpace(field.EnvVar); envVar != "" && envVar != "-" {
+			if v, ok := cfg[envVar]; ok {
 				return v
 			}
 		}

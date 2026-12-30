@@ -12,8 +12,30 @@ services:
     environment:
       PUID: {{ yamlQuote (printf "%d" .PUID) }}
       PGID: {{ yamlQuote (printf "%d" .PGID) }}
+{{- $hasPort := false }}
+{{- $hasQueryPort := false }}
+{{- $hasRestPort := false }}
+{{- range .Ports }}
+{{- if and (eq .Purpose "game") (not $hasPort) }}
+{{- $hasPort = true }}
+      PORT: {{ yamlQuote (printf "%d" .ContainerPort) }}
+{{- else if and (eq .Purpose "query") (not $hasQueryPort) }}
+{{- $hasQueryPort = true }}
+      QUERY_PORT: {{ yamlQuote (printf "%d" .ContainerPort) }}
+{{- else if and (eq .Purpose "rest") (not $hasRestPort) }}
+{{- $hasRestPort = true }}
+      REST_API_PORT: {{ yamlQuote (printf "%d" .ContainerPort) }}
+{{- end }}
+{{- end }}
+{{- if not $hasRestPort }}
+{{- $hasRestPort = true }}
+      REST_API_PORT: "8212"
+{{- end }}
+      REST_API_ENABLED: "true"
 {{- range .EnvPairs }}
+{{- if and (ne .Key "REST_API_ENABLED") (ne .Key "REST_API_PORT") (or (not $hasPort) (ne .Key "PORT")) (or (not $hasQueryPort) (ne .Key "QUERY_PORT")) }}
       {{ .Key }}: {{ yamlQuote .Value }}
+{{- end }}
 {{- end }}
     volumes:
       - {{ yamlQuote (printf "%s:/palworld" .DataDir) }}

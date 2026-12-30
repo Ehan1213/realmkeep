@@ -171,6 +171,7 @@ func (s *Service) deployInstanceLocked(
 		DataDir:          dataDir,
 		ConfigJSON:       cfgJSON,
 		EnvJSON:          envJSON,
+		CurrentVersion:   strings.TrimSpace(firstNonEmpty(cfgMap["VERSION"], envMap["VERSION"])),
 	}
 
 	if err := s.deps.Store.CreateInstance(ctx, inst); err != nil {
@@ -438,16 +439,27 @@ func (s *Service) computeUsableRAM(host *Host) int64 {
 
 func (s *Service) evictInstanceLocked(ctx context.Context, actor Actor, inst *Instance) error {
 	s.stopLogTailer(inst.ID)
-	s.runPreBackupHooks(ctx, inst)
+	s.resetPlayerTracker(inst.ID)
+
+	preHooksRan := s.runPreBackupHooks(ctx, inst)
+	stopped := false
+	if preHooksRan {
+		defer func() {
+			if !stopped {
+				s.runPostBackupHooks(ctx, inst)
+			}
+		}()
+	}
+
+	if err := s.docker().Stop(ctx, inst.ID, defaultStopTimeout); err != nil {
+		return err
+	}
+	stopped = true
 
 	if s.deps.BackupDest != nil && inst.DataDir != "" {
 		if _, err := os.Stat(inst.DataDir); err == nil {
 			_, _ = s.createBackupRecord(ctx, inst, BackupKindPreStop, "pre-evict", "pre-eviction checkpoint")
 		}
-	}
-
-	if err := s.docker().Stop(ctx, inst.ID, defaultStopTimeout); err != nil {
-		return err
 	}
 
 	inst.Status = StatusStopped
@@ -588,19 +600,33 @@ func (s *Service) StopInstance(ctx context.Context, actor Actor, instanceID stri
 		}
 	}
 
+	wasRunning := inst.Status == StatusRunning
 	s.stopLogTailer(inst.ID)
-	if inst.Status == StatusRunning {
-		s.runPreBackupHooks(ctx, inst)
-		if s.deps.BackupDest != nil && inst.DataDir != "" {
-			if _, err := os.Stat(inst.DataDir); err == nil {
-				_, _ = s.createBackupRecord(ctx, inst, BackupKindPreStop, "pre-stop", "pre-stop checkpoint")
-			}
+	s.resetPlayerTracker(inst.ID)
+
+	preHooksRan := false
+	stopped := false
+	if wasRunning {
+		preHooksRan = s.runPreBackupHooks(ctx, inst)
+		if preHooksRan {
+			defer func() {
+				if !stopped {
+					s.runPostBackupHooks(ctx, inst)
+				}
+			}()
 		}
 	}
 
 	if err := s.docker().Stop(ctx, inst.ID, defaultStopTimeout); err != nil && !errors.Is(err, ErrNotFound) {
 		_ = s.RecordAudit(ctx, actor, inst.HostID, inst.ID, "instance.stop", "instance", inst.ID, "error", err.Error(), nil)
 		return err
+	}
+	stopped = true
+
+	if wasRunning && s.deps.BackupDest != nil && inst.DataDir != "" {
+		if _, err := os.Stat(inst.DataDir); err == nil {
+			_, _ = s.createBackupRecord(ctx, inst, BackupKindPreStop, "pre-stop", "pre-stop checkpoint")
+		}
 	}
 
 	inst.Status = StatusStopped
@@ -638,6 +664,7 @@ func (s *Service) RestartInstance(ctx context.Context, actor Actor, instanceID s
 	}
 
 	s.stopLogTailer(inst.ID)
+	s.resetPlayerTracker(inst.ID)
 	inst.Status = StatusStarting
 	if err := s.deps.Store.UpdateInstance(ctx, inst); err != nil {
 		return err
@@ -696,6 +723,7 @@ func (s *Service) DeleteInstance(ctx context.Context, actor Actor, instanceID st
 	}
 
 	s.stopLogTailer(inst.ID)
+	s.resetPlayerTracker(inst.ID)
 	if s.docker() != nil {
 		if err := s.docker().Remove(ctx, inst.ID, removeFiles); err != nil && !errors.Is(err, ErrNotFound) {
 			_ = s.RecordAudit(ctx, actor, inst.HostID, inst.ID, "instance.delete", "instance", inst.ID, "error", err.Error(), nil)
@@ -844,8 +872,9 @@ func (s *Service) BackupInstance(ctx context.Context, actor Actor, instanceID st
 	}
 
 	if inst.Status == StatusRunning {
-		s.runPreBackupHooks(ctx, inst)
-		defer s.runPostBackupHooks(ctx, inst)
+		if s.runPreBackupHooks(ctx, inst) {
+			defer s.runPostBackupHooks(ctx, inst)
+		}
 	}
 
 	b, err := s.createBackupRecord(ctx, inst, kind, tag, "")
@@ -926,6 +955,7 @@ func (s *Service) RestoreBackup(ctx context.Context, actor Actor, backupID strin
 
 	if inst.Status == StatusRunning && s.docker() != nil {
 		s.stopLogTailer(inst.ID)
+		s.resetPlayerTracker(inst.ID)
 		if err := s.docker().Stop(ctx, inst.ID, defaultStopTimeout); err != nil && !errors.Is(err, ErrNotFound) {
 			return err
 		}
@@ -1036,21 +1066,25 @@ func (s *Service) pruneBackups(ctx context.Context, inst *Instance) {
 	}
 }
 
-func (s *Service) runPreBackupHooks(ctx context.Context, inst *Instance) {
+func (s *Service) runPreBackupHooks(ctx context.Context, inst *Instance) bool {
 	if s.deps.Catalog == nil || s.docker() == nil {
-		return
+		return false
 	}
 	m, err := s.deps.Catalog.GetGame(inst.GameID)
 	if err != nil {
-		return
+		return false
 	}
+	ran := false
 	for _, hook := range m.PreBackupHooks {
 		fields := strings.Fields(hook)
 		if len(fields) == 0 {
 			continue
 		}
-		_, _ = s.docker().Exec(ctx, inst.ID, fields)
+		if res, execErr := s.docker().Exec(ctx, inst.ID, fields); execErr == nil && (res == nil || res.ExitCode == 0) {
+			ran = true
+		}
 	}
+	return ran
 }
 
 func (s *Service) runPostBackupHooks(ctx context.Context, inst *Instance) {
@@ -1061,13 +1095,49 @@ func (s *Service) runPostBackupHooks(ctx context.Context, inst *Instance) {
 	if err != nil {
 		return
 	}
+	postCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+	defer cancel()
 	for _, hook := range m.PostBackupHooks {
 		fields := strings.Fields(hook)
 		if len(fields) == 0 {
 			continue
 		}
-		_, _ = s.docker().Exec(ctx, inst.ID, fields)
+		_, _ = s.docker().Exec(postCtx, inst.ID, fields)
 	}
+}
+
+func (s *Service) resetPlayerTracker(instanceID string) {
+	if instanceID == "" {
+		return
+	}
+	if r, ok := s.deps.LogIngestor.(PlayerTrackerResetter); ok && r != nil {
+		r.Reset(instanceID)
+		return
+	}
+	if r, ok := s.deps.Query.(PlayerTrackerResetter); ok && r != nil {
+		r.Reset(instanceID)
+	}
+}
+
+func (s *Service) manifestConfigDefaults(gameID string) map[string]string {
+	defaults := make(map[string]string)
+	if s.deps.Catalog == nil {
+		return defaults
+	}
+	m, err := s.deps.Catalog.GetGame(gameID)
+	if err != nil || m == nil {
+		return defaults
+	}
+	for _, f := range m.ConfigSchema {
+		if strings.TrimSpace(f.Default) == "" {
+			continue
+		}
+		defaults[f.Key] = f.Default
+		if f.EnvVar != "" {
+			defaults[f.EnvVar] = f.Default
+		}
+	}
+	return defaults
 }
 
 func (s *Service) maybeStartLogTailer(_ context.Context, inst *Instance) {
@@ -1096,9 +1166,10 @@ func (s *Service) maybeStartLogTailer(_ context.Context, inst *Instance) {
 	instanceID := inst.ID
 	d := s.docker()
 	ingestor := s.deps.LogIngestor
+	since := time.Now().UTC()
 
 	go func() {
-		rc, err := d.Logs(tailCtx, instanceID, LogOptions{Follow: true})
+		rc, err := d.Logs(tailCtx, instanceID, LogOptions{Follow: true, Since: since})
 		if err != nil {
 			cancel()
 			return
@@ -1153,6 +1224,7 @@ func (s *Service) queryInstancePlayers(ctx context.Context, inst *Instance) (*Pl
 	}
 	cfg := parseStringMap(inst.ConfigJSON)
 	env := parseStringMap(inst.EnvJSON)
+	defaults := s.manifestConfigDefaults(inst.GameID)
 
 	portByPurpose := make(map[string]PortAllocation, len(ports))
 	for _, p := range ports {
@@ -1171,7 +1243,7 @@ func (s *Service) queryInstancePlayers(ctx context.Context, inst *Instance) (*Pl
 		if p, ok := portByPurpose["rcon"]; ok {
 			meta["rcon_port"] = strconv.Itoa(p.HostPort)
 		}
-		if pw := firstNonEmpty(cfg["RCON_PASSWORD"], env["RCON_PASSWORD"]); pw != "" {
+		if pw := firstNonEmpty(cfg["RCON_PASSWORD"], env["RCON_PASSWORD"], defaults["RCON_PASSWORD"]); pw != "" {
 			meta["rcon_password"] = pw
 			password = pw
 		}
@@ -1181,7 +1253,10 @@ func (s *Service) queryInstancePlayers(ctx context.Context, inst *Instance) (*Pl
 		} else if p, ok := portByPurpose["game"]; ok {
 			port = p.HostPort
 		}
-		password = firstNonEmpty(cfg["ADMIN_PASSWORD"], env["ADMIN_PASSWORD"])
+		password = firstNonEmpty(cfg["ADMIN_PASSWORD"], env["ADMIN_PASSWORD"], defaults["ADMIN_PASSWORD"])
+		if mp := firstNonEmpty(cfg["MAX_PLAYERS"], env["MAX_PLAYERS"], cfg["PLAYERS"], env["PLAYERS"], defaults["MAX_PLAYERS"], defaults["PLAYERS"]); mp != "" {
+			meta["max_players"] = mp
+		}
 	default:
 		if p, ok := portByPurpose["query"]; ok {
 			port = p.HostPort
@@ -1190,7 +1265,10 @@ func (s *Service) queryInstancePlayers(ctx context.Context, inst *Instance) (*Pl
 		} else if p, ok := portByPurpose["rest"]; ok {
 			port = p.HostPort
 		}
-		password = firstNonEmpty(cfg["ADMIN_PASSWORD"], env["ADMIN_PASSWORD"], cfg["RCON_PASSWORD"], env["RCON_PASSWORD"])
+		password = firstNonEmpty(cfg["ADMIN_PASSWORD"], env["ADMIN_PASSWORD"], cfg["RCON_PASSWORD"], env["RCON_PASSWORD"], defaults["ADMIN_PASSWORD"], defaults["RCON_PASSWORD"])
+		if mp := firstNonEmpty(cfg["MAX_PLAYERS"], env["MAX_PLAYERS"], defaults["MAX_PLAYERS"]); mp != "" {
+			meta["max_players"] = mp
+		}
 	}
 
 	return s.deps.Query.QueryPlayers(ctx, QueryTarget{

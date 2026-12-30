@@ -219,8 +219,10 @@ func findComposeWorkDir(baseDir, instanceID string) string {
 		if err != nil {
 			continue
 		}
-		svcName, ctrName := parseComposeMetadata(raw)
-		if ctrName == wantContainer || svcName == instanceID || entry.Name() == instanceID {
+		if entry.Name() == instanceID || entry.Name() == wantContainer {
+			return dir
+		}
+		if composeMatchesInstance(raw, instanceID, wantContainer) {
 			return dir
 		}
 	}
@@ -314,6 +316,7 @@ func (r *Runner) targetService(instanceID, workDir string) string {
 type composeMetadataDoc struct {
 	Services map[string]struct {
 		ContainerName string `yaml:"container_name"`
+		Labels        any    `yaml:"labels"`
 	} `yaml:"services"`
 }
 
@@ -333,6 +336,54 @@ func parseComposeMetadata(composeYAML []byte) (serviceName, containerName string
 	serviceName = keys[0]
 	containerName = strings.TrimSpace(doc.Services[serviceName].ContainerName)
 	return serviceName, containerName
+}
+
+func composeMatchesInstance(composeYAML []byte, instanceID, wantContainer string) bool {
+	if len(composeYAML) == 0 {
+		return false
+	}
+	var doc composeMetadataDoc
+	if err := yaml.Unmarshal(composeYAML, &doc); err != nil || len(doc.Services) == 0 {
+		return false
+	}
+	for svcName, svc := range doc.Services {
+		ctrName := strings.TrimSpace(svc.ContainerName)
+		if svcName == instanceID || ctrName == wantContainer || ctrName == instanceID {
+			return true
+		}
+		labels := parseComposeLabels(svc.Labels)
+		for _, key := range []string{"realmkeep.instance_id", "com.realmkeep.instance_id", "realmkeep.instance", "instance_id"} {
+			if strings.TrimSpace(labels[key]) == instanceID {
+				return true
+			}
+		}
+		if strings.TrimSpace(labels["com.docker.compose.project"]) == wantContainer {
+			return true
+		}
+	}
+	return false
+}
+
+func parseComposeLabels(raw any) map[string]string {
+	out := make(map[string]string)
+	switch v := raw.(type) {
+	case map[string]any:
+		for k, val := range v {
+			out[strings.TrimSpace(k)] = strings.TrimSpace(fmt.Sprintf("%v", val))
+		}
+	case map[any]any:
+		for k, val := range v {
+			out[strings.TrimSpace(fmt.Sprintf("%v", k))] = strings.TrimSpace(fmt.Sprintf("%v", val))
+		}
+	case []any:
+		for _, item := range v {
+			s := strings.TrimSpace(fmt.Sprintf("%v", item))
+			if k, val, ok := strings.Cut(s, "="); ok {
+				out[strings.TrimSpace(k)] = strings.TrimSpace(val)
+			}
+		}
+	}
+	return out
 }
 
 // Deploy writes compose.yml, optionally pulls the image, creates the container without starting it,
@@ -366,8 +417,8 @@ func (r *Runner) Deploy(ctx context.Context, req core.DeployRequest) (*core.Cont
 		}
 	}
 
-	if _, stderr, code, err := r.runCompose(ctx, req.WorkDir, req.InstanceID, "up", "--no-start"); err != nil || code != 0 {
-		return nil, fmt.Errorf("docker compose up --no-start failed (exit %d): %s: %w", code, strings.TrimSpace(string(stderr)), err)
+	if _, stderr, code, err := r.runCompose(ctx, req.WorkDir, req.InstanceID, "up", "--no-start", "--force-recreate"); err != nil || code != 0 {
+		return nil, fmt.Errorf("docker compose up --no-start --force-recreate failed (exit %d): %s: %w", code, strings.TrimSpace(string(stderr)), err)
 	}
 
 	return r.Inspect(ctx, req.InstanceID)
@@ -497,18 +548,10 @@ func (r *Runner) Inspect(ctx context.Context, instanceID string) (*core.Containe
 	workDir, _ := r.resolveWorkDir(instanceID)
 	target := r.targetContainer(instanceID, workDir)
 
-	stdout, stderr, code, err := r.cmdRunner().Run(ctx, workDir, r.dockerBin(), "inspect", "--format", "json", target)
+	stdout, stderr, code, err := r.cmdRunner().Run(ctx, workDir, r.dockerBin(), "inspect", target)
 	if (err != nil || code != 0) && workDir != "" {
 		if cid, psErr := r.composeContainerID(ctx, workDir, instanceID); psErr == nil && cid != "" {
-			stdout, stderr, code, err = r.cmdRunner().Run(ctx, workDir, r.dockerBin(), "inspect", "--format", "json", cid)
-			if err == nil && code == 0 {
-				r.mu.Lock()
-				if r.containerNames == nil {
-					r.containerNames = make(map[string]string)
-				}
-				r.containerNames[instanceID] = cid
-				r.mu.Unlock()
-			}
+			stdout, stderr, code, err = r.cmdRunner().Run(ctx, workDir, r.dockerBin(), "inspect", cid)
 		}
 	}
 	if err != nil || code != 0 {
@@ -533,8 +576,12 @@ func (r *Runner) Inspect(ctx context.Context, instanceID string) (*core.Containe
 	if imageName == "" {
 		imageName = strings.TrimSpace(payload.Image)
 	}
-	if len(payload.RepoDigests) > 0 && payload.RepoDigests[0] != "" {
-		imageDigest = payload.RepoDigests[0]
+	if len(payload.RepoDigests) > 0 && strings.TrimSpace(payload.RepoDigests[0]) != "" {
+		imageDigest = strings.TrimSpace(payload.RepoDigests[0])
+	} else if imgRef := strings.TrimSpace(payload.Image); imgRef != "" {
+		if resolved := r.resolveImageRepoDigest(ctx, workDir, imgRef); resolved != "" {
+			imageDigest = resolved
+		}
 	}
 
 	return &core.ContainerInfo{
@@ -549,6 +596,23 @@ func (r *Runner) Inspect(ctx context.Context, instanceID string) (*core.Containe
 		FinishedAt:  parseDockerTime(payload.State.FinishedAt),
 		Health:      health,
 	}, nil
+}
+
+func (r *Runner) resolveImageRepoDigest(ctx context.Context, workDir, imageRef string) string {
+	stdout, _, code, err := r.cmdRunner().Run(ctx, workDir, r.dockerBin(), "inspect", imageRef)
+	if err != nil || code != 0 {
+		return ""
+	}
+	imgPayload, err := parseInspectJSON(stdout)
+	if err != nil {
+		return ""
+	}
+	for _, d := range imgPayload.RepoDigests {
+		if trimmed := strings.TrimSpace(d); trimmed != "" {
+			return trimmed
+		}
+	}
+	return ""
 }
 
 func parseInspectJSON(raw []byte) (*dockerInspectPayload, error) {
@@ -598,10 +662,10 @@ func (r *Runner) Stats(ctx context.Context, instanceID string) (*core.ContainerS
 	workDir, _ := r.resolveWorkDir(instanceID)
 	target := r.targetContainer(instanceID, workDir)
 
-	stdout, stderr, code, err := r.cmdRunner().Run(ctx, workDir, r.dockerBin(), "stats", "--no-stream", "--format", "json", target)
+	stdout, stderr, code, err := r.cmdRunner().Run(ctx, workDir, r.dockerBin(), "stats", "--no-stream", "--format", "{{json .}}", target)
 	if (err != nil || code != 0) && workDir != "" {
 		if cid, psErr := r.composeContainerID(ctx, workDir, instanceID); psErr == nil && cid != "" {
-			stdout, stderr, code, err = r.cmdRunner().Run(ctx, workDir, r.dockerBin(), "stats", "--no-stream", "--format", "json", cid)
+			stdout, stderr, code, err = r.cmdRunner().Run(ctx, workDir, r.dockerBin(), "stats", "--no-stream", "--format", "{{json .}}", cid)
 		}
 	}
 	if err != nil || code != 0 {
@@ -732,22 +796,30 @@ func (r *Runner) Logs(ctx context.Context, instanceID string, opts core.LogOptio
 	workDir, _ := r.resolveWorkDir(instanceID)
 	target := r.targetContainer(instanceID, workDir)
 
-	args := []string{"logs"}
-	if opts.Follow {
-		args = append(args, "--follow")
+	buildArgs := func(ctr string) []string {
+		args := []string{"logs"}
+		if opts.Follow {
+			args = append(args, "--follow")
+		}
+		if opts.Tail > 0 {
+			args = append(args, "--tail", strconv.Itoa(opts.Tail))
+		}
+		if !opts.Since.IsZero() {
+			args = append(args, "--since", opts.Since.UTC().Format(time.RFC3339Nano))
+		}
+		if opts.Timestamps {
+			args = append(args, "--timestamps")
+		}
+		return append(args, ctr)
 	}
-	if opts.Tail > 0 {
-		args = append(args, "--tail", strconv.Itoa(opts.Tail))
-	}
-	if !opts.Since.IsZero() {
-		args = append(args, "--since", opts.Since.UTC().Format(time.RFC3339Nano))
-	}
-	if opts.Timestamps {
-		args = append(args, "--timestamps")
-	}
-	args = append(args, target)
 
-	return r.cmdRunner().Stream(ctx, workDir, r.dockerBin(), args...)
+	rc, err := r.cmdRunner().Stream(ctx, workDir, r.dockerBin(), buildArgs(target)...)
+	if err != nil && workDir != "" {
+		if cid, psErr := r.composeContainerID(ctx, workDir, instanceID); psErr == nil && cid != "" && cid != target {
+			return r.cmdRunner().Stream(ctx, workDir, r.dockerBin(), buildArgs(cid)...)
+		}
+	}
+	return rc, err
 }
 
 // Exec runs a command inside the instance's service container via docker compose exec -T.
@@ -768,11 +840,31 @@ func (r *Runner) Exec(ctx context.Context, instanceID string, cmd []string) (*co
 	if err != nil && code < 0 {
 		return nil, fmt.Errorf("docker compose exec failed: %w", err)
 	}
-	return &core.ExecResult{
+	res := &core.ExecResult{
 		ExitCode: code,
 		Stdout:   string(stdout),
 		Stderr:   string(stderr),
-	}, nil
+	}
+	if code != 0 {
+		msg := strings.TrimSpace(string(stderr))
+		if msg == "" {
+			msg = strings.TrimSpace(string(stdout))
+		}
+		if err != nil {
+			if msg != "" {
+				return res, fmt.Errorf("docker compose exec exited with code %d: %s: %w", code, msg, err)
+			}
+			return res, fmt.Errorf("docker compose exec exited with code %d: %w", code, err)
+		}
+		if msg != "" {
+			return res, fmt.Errorf("docker compose exec exited with code %d: %s", code, msg)
+		}
+		return res, fmt.Errorf("docker compose exec exited with code %d", code)
+	}
+	if err != nil {
+		return res, fmt.Errorf("docker compose exec failed: %w", err)
+	}
+	return res, nil
 }
 
 // PullImage pulls image and extracts RepoDigests[0] via docker inspect.
@@ -787,7 +879,7 @@ func (r *Runner) PullImage(ctx context.Context, image string) (string, error) {
 		return "", fmt.Errorf("docker pull %s failed (exit %d): %s: %w", img, code, strings.TrimSpace(string(stderr)), err)
 	}
 
-	stdout, stderr, code, err := r.cmdRunner().Run(ctx, "", r.dockerBin(), "inspect", "--format", "json", img)
+	stdout, stderr, code, err := r.cmdRunner().Run(ctx, "", r.dockerBin(), "inspect", img)
 	if err != nil || code != 0 {
 		return "", fmt.Errorf("docker inspect %s failed (exit %d): %s: %w", img, code, strings.TrimSpace(string(stderr)), err)
 	}

@@ -24,8 +24,19 @@ import (
 // DefaultMinFreePercent is the default minimum free disk percentage required before creating a backup.
 const DefaultMinFreePercent = 10.0
 
-// DefaultMaxRestoreBytes is the default decompression byte cap (4 GiB) during archive restore.
-const DefaultMaxRestoreBytes int64 = 4 << 30
+// DefaultMaxRestoreBytes is the default decompression byte cap (16 GiB) during archive restore.
+const DefaultMaxRestoreBytes int64 = 16 << 30
+
+// DefaultExcludeDirs are immutable runtime/SteamCMD directories and nested game backup folders
+// excluded from local backups by default.
+var DefaultExcludeDirs = []string{
+	"steamapps/downloading",
+	"steamapps/temp",
+	"Pal/Binaries",
+	"Engine",
+	"linux64",
+	"Pal/Saved/Backup",
+}
 
 // LocalDestination stores .tar.zst backups and tagged checkpoints on the local filesystem.
 type LocalDestination struct {
@@ -34,6 +45,8 @@ type LocalDestination struct {
 	DiskSpaceFunc   func(path string) (totalBytes, freeBytes uint64, err error)
 	ChownFunc       func(path string, uid, gid int) error
 	MaxRestoreBytes int64
+	// ExcludePaths overrides DefaultExcludeDirs when non-nil (an explicit empty slice disables excludes).
+	ExcludePaths []string
 }
 
 // Compile-time check that LocalDestination satisfies core.BackupDestination.
@@ -55,6 +68,13 @@ func (d *LocalDestination) maxRestoreBytes() int64 {
 		return DefaultMaxRestoreBytes
 	}
 	return d.MaxRestoreBytes
+}
+
+func (d *LocalDestination) excludePaths() []string {
+	if d.ExcludePaths != nil {
+		return d.ExcludePaths
+	}
+	return DefaultExcludeDirs
 }
 
 func (d *LocalDestination) diskSpace(path string) (uint64, uint64, error) {
@@ -112,7 +132,8 @@ func (d *LocalDestination) Save(ctx context.Context, req core.BackupSaveRequest)
 		return nil, fmt.Errorf("%w: source path %q is not a directory", core.ErrInvalidInput, req.SourceDir)
 	}
 
-	estimatedBytes, err := estimateDirBytes(ctx, req.SourceDir)
+	excludes := d.excludePaths()
+	estimatedBytes, err := estimateDirBytes(ctx, req.SourceDir, excludes)
 	if err != nil {
 		return nil, fmt.Errorf("estimate source size: %w", err)
 	}
@@ -174,7 +195,7 @@ func (d *LocalDestination) Save(ctx context.Context, req core.BackupSaveRequest)
 	}
 	tw := tar.NewWriter(zw)
 
-	if err := writeDirToTar(ctx, tw, req.SourceDir); err != nil {
+	if err := writeDirToTar(ctx, tw, req.SourceDir, excludes); err != nil {
 		_ = tw.Close()
 		_ = zw.Close()
 		return nil, err
@@ -789,20 +810,56 @@ func sanitizeSegment(s string) string {
 	return out
 }
 
-func estimateDirBytes(ctx context.Context, root string) (int64, error) {
+func isExcludedRelPath(relSlash string, excludes []string) bool {
+	if len(excludes) == 0 {
+		return false
+	}
+	norm := strings.Trim(relSlash, "/")
+	if norm == "" || norm == "." {
+		return false
+	}
+	for _, raw := range excludes {
+		ex := strings.Trim(filepath.ToSlash(filepath.Clean(raw)), "/")
+		if ex == "" || ex == "." {
+			continue
+		}
+		if norm == ex || strings.HasPrefix(norm, ex+"/") {
+			return true
+		}
+	}
+	return false
+}
+
+func estimateDirBytes(ctx context.Context, root string, excludes []string) (int64, error) {
 	var total int64
-	err := filepath.WalkDir(root, func(_ string, entry fs.DirEntry, walkErr error) error {
+	err := filepath.WalkDir(root, func(path string, entry fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
+			if errors.Is(walkErr, os.ErrNotExist) {
+				return nil
+			}
 			return walkErr
 		}
 		if err := ctx.Err(); err != nil {
 			return err
+		}
+		rel, err := filepath.Rel(root, path)
+		if err != nil {
+			return err
+		}
+		if rel != "." && isExcludedRelPath(filepath.ToSlash(rel), excludes) {
+			if entry.IsDir() {
+				return filepath.SkipDir
+			}
+			return nil
 		}
 		if entry.IsDir() || entry.Type()&os.ModeSymlink != 0 {
 			return nil
 		}
 		info, err := entry.Info()
 		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				return nil
+			}
 			return err
 		}
 		if info.Mode().IsRegular() {
@@ -813,24 +870,50 @@ func estimateDirBytes(ctx context.Context, root string) (int64, error) {
 	return total, err
 }
 
-func writeDirToTar(ctx context.Context, tw *tar.Writer, sourceDir string) error {
-	return filepath.WalkDir(sourceDir, func(path string, entry fs.DirEntry, walkErr error) error {
+type zeroReader struct{}
+
+func (zeroReader) Read(p []byte) (int, error) {
+	for i := range p {
+		p[i] = 0
+	}
+	return len(p), nil
+}
+
+func writeDirToTar(ctx context.Context, tw *tar.Writer, sourceDir string, excludes []string) error {
+	cleanSource, err := filepath.Abs(filepath.Clean(sourceDir))
+	if err != nil {
+		return err
+	}
+	return filepath.WalkDir(cleanSource, func(path string, entry fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
+			if errors.Is(walkErr, os.ErrNotExist) {
+				return nil
+			}
 			return walkErr
 		}
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		rel, err := filepath.Rel(sourceDir, path)
+		rel, err := filepath.Rel(cleanSource, path)
 		if err != nil {
 			return err
 		}
 		if rel == "." {
 			return nil
 		}
+		relSlash := filepath.ToSlash(rel)
+		if isExcludedRelPath(relSlash, excludes) {
+			if entry.IsDir() {
+				return filepath.SkipDir
+			}
+			return nil
+		}
 
 		info, err := entry.Info()
 		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				return nil
+			}
 			return err
 		}
 		mode := info.Mode()
@@ -838,40 +921,94 @@ func writeDirToTar(ctx context.Context, tw *tar.Writer, sourceDir string) error 
 			return nil
 		}
 
-		var linkTarget string
 		if mode&os.ModeSymlink != 0 {
-			linkTarget, err = os.Readlink(path)
+			linkTarget, err := os.Readlink(path)
+			if err != nil {
+				if errors.Is(err, os.ErrNotExist) {
+					return nil
+				}
+				return err
+			}
+			// Skip absolute symlinks and symlinks that escape sourceDir so Restore()
+			// will never reject a backup produced by Save().
+			if strings.HasPrefix(linkTarget, "/") || strings.HasPrefix(linkTarget, "\\") || filepath.IsAbs(linkTarget) {
+				return nil
+			}
+			resolved := filepath.Clean(filepath.Join(filepath.Dir(path), filepath.FromSlash(linkTarget)))
+			if relLink, relErr := filepath.Rel(cleanSource, resolved); relErr != nil || relLink == ".." || strings.HasPrefix(relLink, ".."+string(filepath.Separator)) {
+				return nil
+			}
+			hdr, err := tar.FileInfoHeader(info, linkTarget)
 			if err != nil {
 				return err
 			}
+			hdr.Name = relSlash
+			hdr.Format = tar.FormatPAX
+			return tw.WriteHeader(hdr)
 		}
 
-		hdr, err := tar.FileInfoHeader(info, linkTarget)
+		if info.IsDir() {
+			hdr, err := tar.FileInfoHeader(info, "")
+			if err != nil {
+				return err
+			}
+			hdr.Name = relSlash
+			if !strings.HasSuffix(hdr.Name, "/") {
+				hdr.Name += "/"
+			}
+			hdr.Format = tar.FormatPAX
+			return tw.WriteHeader(hdr)
+		}
+
+		// Regular file: open and re-stat before writing tar header so vanished or
+		// concurrently growing/shrinking live files never corrupt or abort the archive.
+		f, err := os.Open(path)
 		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				return nil
+			}
 			return err
 		}
-		hdr.Name = filepath.ToSlash(rel)
-		if info.IsDir() && !strings.HasSuffix(hdr.Name, "/") {
-			hdr.Name += "/"
+		fi, err := f.Stat()
+		if err != nil {
+			_ = f.Close()
+			if errors.Is(err, os.ErrNotExist) {
+				return nil
+			}
+			return err
 		}
+		if !fi.Mode().IsRegular() {
+			_ = f.Close()
+			return nil
+		}
+
+		size := fi.Size()
+		hdr, err := tar.FileInfoHeader(fi, "")
+		if err != nil {
+			_ = f.Close()
+			return err
+		}
+		hdr.Name = relSlash
+		hdr.Size = size
 		hdr.Format = tar.FormatPAX
 
 		if err := tw.WriteHeader(hdr); err != nil {
+			_ = f.Close()
 			return err
 		}
-		if mode.IsRegular() {
-			f, err := os.Open(path)
-			if err != nil {
-				return err
+
+		written, copyErr := io.Copy(tw, io.LimitReader(f, size))
+		closeErr := f.Close()
+		if copyErr != nil {
+			return copyErr
+		}
+		if written < size {
+			if _, padErr := io.CopyN(tw, zeroReader{}, size-written); padErr != nil {
+				return padErr
 			}
-			_, copyErr := io.Copy(tw, f)
-			closeErr := f.Close()
-			if copyErr != nil {
-				return copyErr
-			}
-			if closeErr != nil {
-				return closeErr
-			}
+		}
+		if closeErr != nil {
+			return closeErr
 		}
 		return nil
 	})

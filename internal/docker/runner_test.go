@@ -93,9 +93,17 @@ func TestRunnerDeployLifecycleAndComposeBinary(t *testing.T) {
 		}
 	}`
 
+	imageInspectJSON := `[{
+		"Id": "sha256:11112222",
+		"RepoDigests": ["itzg/minecraft-server@sha256:abcdef0123456789"]
+	}]`
+
 	fake := &fakeCmdRunner{
 		handler: func(_ context.Context, _ string, name string, args ...string) fakeCmdResponse {
-			if name == "docker" && len(args) >= 3 && args[0] == "inspect" {
+			if name == "docker" && len(args) == 2 && args[0] == "inspect" {
+				if args[1] == "sha256:11112222" {
+					return fakeCmdResponse{Stdout: []byte(imageInspectJSON)}
+				}
 				return fakeCmdResponse{Stdout: []byte(inspectJSON)}
 			}
 			return fakeCmdResponse{}
@@ -130,7 +138,7 @@ func TestRunnerDeployLifecycleAndComposeBinary(t *testing.T) {
 	if info.ID != "abc123def456" || info.Name != "realmkeep-mc-survival" || info.State != "created" || info.Health != "starting" {
 		t.Fatalf("unexpected ContainerInfo: %+v", info)
 	}
-	if info.Image != "itzg/minecraft-server:latest" || info.ImageDigest != "sha256:11112222" {
+	if info.Image != "itzg/minecraft-server:latest" || info.ImageDigest != "itzg/minecraft-server@sha256:abcdef0123456789" {
 		t.Fatalf("unexpected image fields: %+v", info)
 	}
 	if !info.StartedAt.IsZero() || !info.FinishedAt.IsZero() {
@@ -138,16 +146,22 @@ func TestRunnerDeployLifecycleAndComposeBinary(t *testing.T) {
 	}
 
 	calls := fake.allCalls()
-	if len(calls) != 3 {
-		t.Fatalf("expected 3 commands (pull, up --no-start, inspect), got %d: %+v", len(calls), calls)
+	if len(calls) != 4 {
+		t.Fatalf("expected 4 commands (pull, up --no-start --force-recreate, inspect container, inspect image), got %d: %+v", len(calls), calls)
 	}
 	wantPull := []string{"compose", "-f", composePath, "-p", "realmkeep-inst-1", "pull"}
 	if strings.Join(calls[0].Args, " ") != strings.Join(wantPull, " ") {
 		t.Fatalf("unexpected pull args: %v", calls[0].Args)
 	}
-	wantUp := []string{"compose", "-f", composePath, "-p", "realmkeep-inst-1", "up", "--no-start"}
+	wantUp := []string{"compose", "-f", composePath, "-p", "realmkeep-inst-1", "up", "--no-start", "--force-recreate"}
 	if strings.Join(calls[1].Args, " ") != strings.Join(wantUp, " ") {
 		t.Fatalf("unexpected up args: %v", calls[1].Args)
+	}
+	if strings.Join(calls[2].Args, " ") != "inspect realmkeep-mc-survival" {
+		t.Fatalf("unexpected container inspect args: %v", calls[2].Args)
+	}
+	if strings.Join(calls[3].Args, " ") != "inspect sha256:11112222" {
+		t.Fatalf("unexpected image inspect args: %v", calls[3].Args)
 	}
 
 	// Test Start, Stop, Restart, Remove with ComposeBinary fallback.
@@ -166,17 +180,17 @@ func TestRunnerDeployLifecycleAndComposeBinary(t *testing.T) {
 	}
 
 	calls = fake.allCalls()
-	if calls[3].Name != "docker-compose" || calls[3].Args[len(calls[3].Args)-1] != "start" {
-		t.Fatalf("unexpected Start call: %+v", calls[3])
+	if calls[4].Name != "docker-compose" || calls[4].Args[len(calls[4].Args)-1] != "start" {
+		t.Fatalf("unexpected Start call: %+v", calls[4])
 	}
-	if strings.Join(calls[4].Args, " ") != fmt.Sprintf("-f %s -p realmkeep-inst-1 stop -t 15", composePath) {
-		t.Fatalf("unexpected Stop args: %v", calls[4].Args)
+	if strings.Join(calls[5].Args, " ") != fmt.Sprintf("-f %s -p realmkeep-inst-1 stop -t 15", composePath) {
+		t.Fatalf("unexpected Stop args: %v", calls[5].Args)
 	}
-	if strings.Join(calls[5].Args, " ") != fmt.Sprintf("-f %s -p realmkeep-inst-1 restart -t 10", composePath) {
-		t.Fatalf("unexpected Restart args: %v", calls[5].Args)
+	if strings.Join(calls[6].Args, " ") != fmt.Sprintf("-f %s -p realmkeep-inst-1 restart -t 10", composePath) {
+		t.Fatalf("unexpected Restart args: %v", calls[6].Args)
 	}
-	if strings.Join(calls[6].Args, " ") != fmt.Sprintf("-f %s -p realmkeep-inst-1 down -v", composePath) {
-		t.Fatalf("unexpected Remove args: %v", calls[6].Args)
+	if strings.Join(calls[7].Args, " ") != fmt.Sprintf("-f %s -p realmkeep-inst-1 down -v", composePath) {
+		t.Fatalf("unexpected Remove args: %v", calls[7].Args)
 	}
 }
 
@@ -315,6 +329,10 @@ func TestRunnerStatsLogsExecAndPullImage(t *testing.T) {
 	}
 
 	calls := fake.allCalls()
+	wantStats := []string{"stats", "--no-stream", "--format", "{{json .}}", "realmkeep-inst-mc"}
+	if strings.Join(calls[0].Args, " ") != strings.Join(wantStats, " ") {
+		t.Fatalf("unexpected stats args: %v", calls[0].Args)
+	}
 	logCall := calls[1]
 	wantLogs := []string{"logs", "--follow", "--tail", "50", "--since", since.Format(time.RFC3339Nano), "--timestamps", "realmkeep-inst-mc"}
 	if strings.Join(logCall.Args, " ") != strings.Join(wantLogs, " ") {
@@ -324,6 +342,90 @@ func TestRunnerStatsLogsExecAndPullImage(t *testing.T) {
 	wantExec := []string{"compose", "-f", filepath.Join(workDir, "compose.yml"), "-p", "realmkeep-inst-mc", "exec", "-T", "minecraft", "rcon-cli", "list"}
 	if strings.Join(execCall.Args, " ") != strings.Join(wantExec, " ") {
 		t.Fatalf("unexpected exec args: %v", execCall.Args)
+	}
+	inspectCall := calls[4]
+	wantInspect := []string{"inspect", "itzg/minecraft-server:latest"}
+	if strings.Join(inspectCall.Args, " ") != strings.Join(wantInspect, " ") {
+		t.Fatalf("unexpected pull inspect args: %v", inspectCall.Args)
+	}
+}
+
+func TestRunnerExecNonZeroLogsFallbackAndStableContainerName(t *testing.T) {
+	workDir := filepath.Join(t.TempDir(), "mc-slug")
+	if err := os.MkdirAll(workDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	composeYAML := "services:\n  mc-slug:\n    image: itzg/minecraft-server:latest\n    container_name: realmkeep-mc-slug\n"
+	if err := os.WriteFile(filepath.Join(workDir, "compose.yml"), []byte(composeYAML), 0o640); err != nil {
+		t.Fatal(err)
+	}
+
+	fake := &fakeCmdRunner{
+		handler: func(_ context.Context, _ string, name string, args ...string) fakeCmdResponse {
+			if name == "docker" && len(args) >= 6 && args[0] == "compose" && args[5] == "exec" {
+				return fakeCmdResponse{
+					Stdout:   []byte("partial output"),
+					Stderr:   []byte("rcon connection refused"),
+					ExitCode: 2,
+					Err:      fmt.Errorf("exit status 2"),
+				}
+			}
+			if name == "docker" && len(args) >= 6 && args[0] == "compose" && args[5] == "ps" {
+				return fakeCmdResponse{Stdout: []byte("ephemeral-cid-42\n")}
+			}
+			if name == "docker" && len(args) == 2 && args[0] == "inspect" && args[1] == "realmkeep-mc-slug" {
+				return fakeCmdResponse{Stderr: []byte("No such object"), ExitCode: 1, Err: fmt.Errorf("exit 1")}
+			}
+			if name == "docker" && len(args) == 2 && args[0] == "inspect" && args[1] == "ephemeral-cid-42" {
+				return fakeCmdResponse{Stdout: []byte(`[{"Id":"ephemeral-cid-42","Name":"/realmkeep-mc-slug","Config":{"Image":"itzg/minecraft-server:latest"},"State":{"Status":"running"}}]`), ExitCode: 0}
+			}
+			return fakeCmdResponse{}
+		},
+		stream: func(_ context.Context, _ string, name string, args ...string) (io.ReadCloser, error) {
+			if name == "docker" && len(args) >= 2 && args[0] == "logs" && args[len(args)-1] == "realmkeep-mc-slug" {
+				return nil, fmt.Errorf("no such container")
+			}
+			if name == "docker" && len(args) >= 2 && args[0] == "logs" && args[len(args)-1] == "ephemeral-cid-42" {
+				return io.NopCloser(strings.NewReader("fallback log line\n")), nil
+			}
+			return nil, fmt.Errorf("unexpected stream call: %s %v", name, args)
+		},
+	}
+
+	r := &Runner{
+		WorkDirs: map[string]string{"inst-mc": workDir},
+		Cmd:      fake,
+	}
+
+	// Exec non-zero exit must return BOTH ExecResult and non-nil error.
+	res, err := r.Exec(context.Background(), "inst-mc", []string{"rcon-cli", "save-all", "flush"})
+	if err == nil {
+		t.Fatalf("expected non-nil error for non-zero Exec exit code")
+	}
+	if res == nil || res.ExitCode != 2 || res.Stdout != "partial output" || res.Stderr != "rcon connection refused" {
+		t.Fatalf("expected ExecResult populated on non-zero exit, got %+v", res)
+	}
+
+	// Inspect fallback must NOT overwrite the stable realmkeep-mc-slug container name.
+	if _, err := r.Inspect(context.Background(), "inst-mc"); err != nil {
+		t.Fatalf("Inspect fallback failed: %v", err)
+	}
+	if got := r.targetContainer("inst-mc", workDir); got != "realmkeep-mc-slug" {
+		t.Fatalf("targetContainer was clobbered by ephemeral ID: got %q, want realmkeep-mc-slug", got)
+	}
+
+	// Logs must fall back to composeContainerID when docker logs <name> fails.
+	rc, err := r.Logs(context.Background(), "inst-mc", core.LogOptions{Tail: 20})
+	if err != nil {
+		t.Fatalf("Logs fallback failed: %v", err)
+	}
+	out, err := io.ReadAll(rc)
+	_ = rc.Close()
+	if err != nil {
+		t.Fatalf("read fallback logs: %v", err)
+	}
+	if string(out) != "fallback log line\n" {
+		t.Fatalf("unexpected fallback logs: %q", string(out))
 	}
 }
 
@@ -755,6 +857,25 @@ func TestRunnerSetWorkDirsFromInstancesAndBaseDirScan(t *testing.T) {
 	scanCalls := fake2.allCalls()
 	if len(scanCalls) != 1 || scanCalls[0].WorkDir != otherSlugDir || scanCalls[0].Args[2] != scanComposePath {
 		t.Fatalf("expected BaseDataDir scan to resolve %s, got %+v", scanComposePath, scanCalls)
+	}
+
+	// Verify BaseDataDir scan also matches compose.yml labels (realmkeep.instance_id).
+	labelDir := filepath.Join(scanDir, "labeled-slug")
+	if err := os.MkdirAll(labelDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	labelComposePath := filepath.Join(labelDir, "compose.yml")
+	if err := os.WriteFile(labelComposePath, []byte("services:\n  game:\n    image: alpine:latest\n    labels:\n      realmkeep.instance_id: inst-labeled\n"), 0o640); err != nil {
+		t.Fatal(err)
+	}
+	fake3 := &fakeCmdRunner{}
+	r3 := &Runner{BaseDataDir: scanDir, Cmd: fake3}
+	if err := r3.Start(ctx, "inst-labeled"); err != nil {
+		t.Fatalf("BaseDataDir label scan Start failed: %v", err)
+	}
+	labelCalls := fake3.allCalls()
+	if len(labelCalls) != 1 || labelCalls[0].WorkDir != labelDir || labelCalls[0].Args[2] != labelComposePath {
+		t.Fatalf("expected BaseDataDir label scan to resolve %s, got %+v", labelComposePath, labelCalls)
 	}
 }
 

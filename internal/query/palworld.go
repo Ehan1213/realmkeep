@@ -107,12 +107,6 @@ func (c *PalworldClient) QueryPlayers(ctx context.Context, target core.QueryTarg
 		CollectedAt: time.Now().UTC(),
 	}
 
-	if maxStr := strings.TrimSpace(target.Meta["max_players"]); maxStr != "" {
-		if m, err := strconv.Atoi(maxStr); err == nil && m >= 0 {
-			status.Max = m
-		}
-	}
-
 	// Best-effort /v1/api/info for server name, version, and max players if exposed.
 	if infoReq, err := http.NewRequestWithContext(ctx, http.MethodGet, baseURL+"/v1/api/info", nil); err == nil {
 		infoReq.SetBasicAuth(username, target.Password)
@@ -131,6 +125,35 @@ func (c *PalworldClient) QueryPlayers(ctx context.Context, target core.QueryTarg
 						status.Max = info.MaxPlayers
 					}
 				}
+			}
+		}
+	}
+
+	// Best-effort /v1/api/metrics for maxplayernum when /v1/api/info did not report max players.
+	if status.Max == 0 {
+		if metricsReq, err := http.NewRequestWithContext(ctx, http.MethodGet, baseURL+"/v1/api/metrics", nil); err == nil {
+			metricsReq.SetBasicAuth(username, target.Password)
+			if metricsResp, err := client.Do(metricsReq); err == nil {
+				defer metricsResp.Body.Close()
+				if metricsResp.StatusCode == http.StatusOK {
+					var metrics struct {
+						MaxPlayerNum float64 `json:"maxplayernum"`
+					}
+					if err := json.NewDecoder(io.LimitReader(metricsResp.Body, 256<<10)).Decode(&metrics); err == nil {
+						if m := int(math.Round(metrics.MaxPlayerNum)); m > 0 {
+							status.Max = m
+						}
+					}
+				}
+			}
+		}
+	}
+
+	// Fall back to target metadata max_players if neither info nor metrics reported it.
+	if status.Max == 0 {
+		if maxStr := strings.TrimSpace(target.Meta["max_players"]); maxStr != "" {
+			if m, err := strconv.Atoi(maxStr); err == nil && m >= 0 {
+				status.Max = m
 			}
 		}
 	}

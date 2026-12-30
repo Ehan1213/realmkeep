@@ -243,7 +243,10 @@ func (c *MinecraftClient) queryRCON(ctx context.Context, target core.QueryTarget
 		return nil, fmt.Errorf("rcon unexpected response id %d", resp.ID)
 	}
 
-	online, maxPlayers, players := parseMinecraftListOutput(resp.Body)
+	online, maxPlayers, players, err := parseMinecraftListOutput(resp.Body)
+	if err != nil {
+		return nil, fmt.Errorf("rcon parse list: %w", err)
+	}
 	return &core.PlayerStatus{
 		Online:      online,
 		Max:         maxPlayers,
@@ -295,21 +298,28 @@ func readRCONPacket(r io.Reader) (*rconPacket, error) {
 }
 
 var (
-	reMCListOfMax = regexp.MustCompile(`(?i)There are\s+(\d+)\s+of a max(?:imum)? of\s+(\d+)\s+players online\s*:?\s*(.*)$`)
-	reMCListSlash = regexp.MustCompile(`(?i)There are\s+(\d+)\s*/\s*(\d+)\s+players online\s*:?\s*(.*)$`)
+	reMCFormatCode = regexp.MustCompile(`§[0-9a-fk-orxA-FK-ORX]`)
+	reMCListOfMax  = regexp.MustCompile(`(?i)There are\s+(\d+)\s+of a max(?:imum)? of\s+(\d+)\s+players online\s*:?\s*(.*)$`)
+	reMCListSlash  = regexp.MustCompile(`(?i)There are\s+(\d+)\s*/\s*(\d+)\s+players online\s*:?\s*(.*)$`)
 )
 
-func parseMinecraftListOutput(out string) (online, maxPlayers int, players []core.PlayerInfo) {
-	trimmed := strings.TrimSpace(out)
+func parseMinecraftListOutput(out string) (online, maxPlayers int, players []core.PlayerInfo, err error) {
+	trimmed := strings.TrimSpace(reMCFormatCode.ReplaceAllString(out, ""))
 	var namesPart string
+	matched := false
 	if m := reMCListOfMax.FindStringSubmatch(trimmed); len(m) == 4 {
 		online, _ = strconv.Atoi(m[1])
 		maxPlayers, _ = strconv.Atoi(m[2])
 		namesPart = m[3]
+		matched = true
 	} else if m := reMCListSlash.FindStringSubmatch(trimmed); len(m) == 4 {
 		online, _ = strconv.Atoi(m[1])
 		maxPlayers, _ = strconv.Atoi(m[2])
 		namesPart = m[3]
+		matched = true
+	}
+	if !matched {
+		return 0, 0, nil, fmt.Errorf("unrecognized minecraft list output: %q", trimmed)
 	}
 
 	if namesPart = strings.TrimSpace(namesPart); namesPart != "" {
@@ -323,7 +333,7 @@ func parseMinecraftListOutput(out string) (online, maxPlayers int, players []cor
 	if online == 0 && len(players) > 0 {
 		online = len(players)
 	}
-	return online, maxPlayers, players
+	return online, maxPlayers, players, nil
 }
 
 func parseMCDescription(raw json.RawMessage) string {

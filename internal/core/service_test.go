@@ -39,9 +39,11 @@ type fakeDocker struct {
 	containers  map[string]*fakeContainer
 	deployErr   error
 	pullErr     error
+	stopErr     error
 	pullDigest  string
 	execResults []*core.ExecResult
 	execCmds    [][]string
+	logOpts     []core.LogOptions
 	onStart     func(instanceID string, c *fakeContainer) error
 }
 
@@ -120,6 +122,9 @@ func (f *fakeDocker) Start(_ context.Context, instanceID string) error {
 func (f *fakeDocker) Stop(_ context.Context, instanceID string, _ time.Duration) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.stopErr != nil {
+		return f.stopErr
+	}
 	c, ok := f.containers[instanceID]
 	if !ok {
 		return core.ErrNotFound
@@ -167,6 +172,7 @@ func (f *fakeDocker) Stats(_ context.Context, instanceID string) (*core.Containe
 
 func (f *fakeDocker) Logs(_ context.Context, instanceID string, opts core.LogOptions) (io.ReadCloser, error) {
 	f.mu.Lock()
+	f.logOpts = append(f.logOpts, opts)
 	c, ok := f.containers[instanceID]
 	if !ok {
 		f.mu.Unlock()
@@ -212,6 +218,7 @@ func (f *fakeDocker) PullImage(_ context.Context, _ string) (string, error) {
 type fakeQuery struct {
 	mu      sync.Mutex
 	players map[string]int
+	targets []core.QueryTarget
 	err     error
 }
 
@@ -228,6 +235,12 @@ func (q *fakeQuery) set(instanceID string, count int) {
 func (q *fakeQuery) QueryPlayers(_ context.Context, target core.QueryTarget) (*core.PlayerStatus, error) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
+	metaCopy := make(map[string]string, len(target.Meta))
+	for k, v := range target.Meta {
+		metaCopy[k] = v
+	}
+	target.Meta = metaCopy
+	q.targets = append(q.targets, target)
 	if q.err != nil {
 		return nil, q.err
 	}
@@ -242,6 +255,7 @@ func (q *fakeQuery) QueryPlayers(_ context.Context, target core.QueryTarget) (*c
 type fakeUpdateChecker struct {
 	mu      sync.Mutex
 	updates map[string]*core.UpdateStatus
+	targets []core.UpdateTarget
 }
 
 func newFakeUpdateChecker() *fakeUpdateChecker {
@@ -251,6 +265,7 @@ func newFakeUpdateChecker() *fakeUpdateChecker {
 func (u *fakeUpdateChecker) CheckUpdate(_ context.Context, target core.UpdateTarget) (*core.UpdateStatus, error) {
 	u.mu.Lock()
 	defer u.mu.Unlock()
+	u.targets = append(u.targets, target)
 	if st, ok := u.updates[target.InstanceID]; ok {
 		cp := *st
 		return &cp, nil
@@ -285,8 +300,9 @@ func (n *fakeNotifier) list() []core.NotificationEvent {
 }
 
 type fakeLogIngestor struct {
-	mu    sync.Mutex
-	lines map[string][]string
+	mu     sync.Mutex
+	lines  map[string][]string
+	resets []string
 }
 
 func (l *fakeLogIngestor) IngestLine(instanceID, line string) {
@@ -296,6 +312,13 @@ func (l *fakeLogIngestor) IngestLine(instanceID, line string) {
 		l.lines = make(map[string][]string)
 	}
 	l.lines[instanceID] = append(l.lines[instanceID], line)
+}
+
+func (l *fakeLogIngestor) Reset(instanceID string) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.resets = append(l.resets, instanceID)
+	delete(l.lines, instanceID)
 }
 
 type fakePlayerOverride struct {
@@ -976,7 +999,16 @@ func TestUploadModAndImportWorld_ValidationAndRollback(t *testing.T) {
 		t.Fatalf("expected invalid world archive rejection, got valRes=%+v err=%v", valRes, err)
 	}
 
-	// ImportWorld accepts valid .tar.gz with world folder + level.dat and updates LEVEL config key
+	// Seed a stale file in world/ to verify ImportWorld cleans targetDir before extracting.
+	stalePath := filepath.Join(mc.DataDir, "world", "stale_old_chunk.dat")
+	if err := os.MkdirAll(filepath.Dir(stalePath), 0o755); err != nil {
+		t.Fatalf("mkdir stale world dir: %v", err)
+	}
+	if err := os.WriteFile(stalePath, []byte("STALE"), 0o644); err != nil {
+		t.Fatalf("write stale file: %v", err)
+	}
+
+	// ImportWorld accepts valid .tar.gz with single wrapper folder, strips double-nesting, cleans stale files, and sets LEVEL=world.
 	validTarGz := buildTarGzBytes(t, map[string]string{
 		"my-realm/level.dat": "LEVEL_DATA",
 	})
@@ -987,11 +1019,14 @@ func TestUploadModAndImportWorld_ValidationAndRollback(t *testing.T) {
 	if !valRes.Valid || valRes.DetectedWorld != "my-realm" {
 		t.Fatalf("expected detected world my-realm, got %+v", valRes)
 	}
-	if !strings.Contains(importedInst.ConfigJSON, `"LEVEL":"my-realm"`) {
-		t.Fatalf("expected LEVEL config updated to my-realm, got %s", importedInst.ConfigJSON)
+	if !strings.Contains(importedInst.ConfigJSON, `"LEVEL":"world"`) {
+		t.Fatalf("expected LEVEL config updated to world, got %s", importedInst.ConfigJSON)
 	}
-	if _, err := os.Stat(filepath.Join(mc.DataDir, "world", "my-realm", "level.dat")); err != nil {
-		t.Fatalf("expected extracted level.dat: %v", err)
+	if _, err := os.Stat(filepath.Join(mc.DataDir, "world", "level.dat")); err != nil {
+		t.Fatalf("expected un-nested level.dat at world/level.dat: %v", err)
+	}
+	if _, err := os.Stat(stalePath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected stale file to be removed before extracting imported world, got err=%v", err)
 	}
 
 	// ImportWorld accepts valid .tar.zst via BackupDest.Restore delegation
@@ -1625,5 +1660,317 @@ func TestDeployAndUpdateInstance_DiskHeadroomCheck(t *testing.T) {
 	got, _ := env.store.GetInstance(env.ctx, inst.ID)
 	if got.Status != core.StatusRunning {
 		t.Fatalf("expected server to remain running when UpdateInstance fails disk pre-check, got %s", got.Status)
+	}
+}
+
+func TestQueryInstancePlayers_ManifestDefaultsAndCurrentVersion(t *testing.T) {
+	env := setupTestEnv(t, 32768)
+	actor := core.Actor{Type: core.ActorWeb, ID: "admin"}
+
+	// 1. Minecraft with explicit VERSION and default RCON_PASSWORD.
+	mc, _, err := env.svc.DeployInstance(env.ctx, actor, core.DeployInstanceRequest{
+		HostID:           "local",
+		Slug:             "mc-def",
+		GameID:           "minecraft",
+		Config:           map[string]string{"EULA": "TRUE", "VERSION": "1.21.3"},
+		StartAfterDeploy: true,
+	})
+	if err != nil {
+		t.Fatalf("deploy mc: %v", err)
+	}
+	if mc.CurrentVersion != "1.21.3" {
+		t.Fatalf("expected CurrentVersion=1.21.3 at deploy time, got %q", mc.CurrentVersion)
+	}
+
+	// 2. Palworld with empty config -> falls back to manifest ADMIN_PASSWORD & MAX_PLAYERS defaults.
+	pal, _, err := env.svc.DeployInstance(env.ctx, actor, core.DeployInstanceRequest{
+		HostID:           "local",
+		Slug:             "pal-def",
+		GameID:           "palworld",
+		StartAfterDeploy: true,
+	})
+	if err != nil {
+		t.Fatalf("deploy palworld: %v", err)
+	}
+
+	// 3. Dragonwilds with OWNER_ID only -> populates meta["max_players"] from manifest default.
+	dw, _, err := env.svc.DeployInstance(env.ctx, actor, core.DeployInstanceRequest{
+		HostID:           "local",
+		Slug:             "dw-def",
+		GameID:           "dragonwilds",
+		Config:           map[string]string{"OWNER_ID": "eos-owner-1"},
+		StartAfterDeploy: true,
+	})
+	if err != nil {
+		t.Fatalf("deploy dragonwilds: %v", err)
+	}
+
+	env.query.mu.Lock()
+	env.query.targets = nil
+	env.query.mu.Unlock()
+
+	if _, _, _, _, err := env.svc.GetInstanceStatus(env.ctx, mc.ID); err != nil {
+		t.Fatalf("status mc: %v", err)
+	}
+	if _, _, _, _, err := env.svc.GetInstanceStatus(env.ctx, pal.ID); err != nil {
+		t.Fatalf("status pal: %v", err)
+	}
+	if _, _, _, _, err := env.svc.GetInstanceStatus(env.ctx, dw.ID); err != nil {
+		t.Fatalf("status dw: %v", err)
+	}
+
+	env.query.mu.Lock()
+	targets := append([]core.QueryTarget(nil), env.query.targets...)
+	env.query.mu.Unlock()
+	if len(targets) != 3 {
+		t.Fatalf("expected 3 query targets, got %d", len(targets))
+	}
+	if targets[0].Password != "realmkeep-rcon" || targets[0].Meta["rcon_password"] != "realmkeep-rcon" {
+		t.Fatalf("expected minecraft default RCON_PASSWORD, got %+v", targets[0])
+	}
+	if targets[1].Password != "realmkeep-admin" || targets[1].Meta["max_players"] != "16" {
+		t.Fatalf("expected palworld default ADMIN_PASSWORD and max_players=16, got %+v", targets[1])
+	}
+	if targets[2].Meta["max_players"] != "8" {
+		t.Fatalf("expected dragonwilds default max_players=8, got %+v", targets[2])
+	}
+
+	// Verify CheckUpdates falls back to config VERSION if inst.CurrentVersion is empty.
+	mc.CurrentVersion = ""
+	if err := env.store.UpdateInstance(env.ctx, mc); err != nil {
+		t.Fatalf("clear CurrentVersion: %v", err)
+	}
+	env.updates.mu.Lock()
+	env.updates.targets = nil
+	env.updates.mu.Unlock()
+
+	if _, err := env.svc.CheckUpdates(env.ctx, "local"); err != nil {
+		t.Fatalf("CheckUpdates: %v", err)
+	}
+	foundMCVersion := false
+	env.updates.mu.Lock()
+	for _, ut := range env.updates.targets {
+		if ut.InstanceID == mc.ID && ut.CurrentVersion == "1.21.3" {
+			foundMCVersion = true
+		}
+	}
+	env.updates.mu.Unlock()
+	if !foundMCVersion {
+		t.Fatalf("expected CheckUpdates to pass config VERSION 1.21.3 when CurrentVersion is empty")
+	}
+}
+
+func TestImportWorld_PalworldAndDragonwildsUnnestingAndGameUserSettings(t *testing.T) {
+	env := setupTestEnv(t, 32768)
+	actor := core.Actor{Type: core.ActorWeb, ID: "admin"}
+
+	// Palworld import with single wrapper dir ABCDEF1234/Level.sav.
+	pal, _, err := env.svc.DeployInstance(env.ctx, actor, core.DeployInstanceRequest{
+		HostID:           "local",
+		Slug:             "pal-imp",
+		GameID:           "palworld",
+		StartAfterDeploy: true,
+	})
+	if err != nil {
+		t.Fatalf("deploy palworld: %v", err)
+	}
+	palZip := buildZipBytes(t, map[string]string{
+		"ABCDEF1234/Level.sav":              "PAL-LEVEL",
+		"ABCDEF1234/Players/00000001.sav":   "PAL-PLAYER",
+	})
+	updatedPal, valPal, err := env.svc.ImportWorld(env.ctx, actor, pal.ID, "palworld.zip", bytes.NewReader(palZip))
+	if err != nil || !valPal.Valid {
+		t.Fatalf("import palworld world: val=%+v err=%v", valPal, err)
+	}
+	if !strings.Contains(updatedPal.ConfigJSON, `"DEDICATED_SERVER_NAME":"ImportedWorld"`) {
+		t.Fatalf("expected DEDICATED_SERVER_NAME=ImportedWorld, got %s", updatedPal.ConfigJSON)
+	}
+	levelSavPath := filepath.Join(pal.DataDir, "Pal", "Saved", "SaveGames", "0", "ImportedWorld", "Level.sav")
+	if raw, err := os.ReadFile(levelSavPath); err != nil || string(raw) != "PAL-LEVEL" {
+		t.Fatalf("expected un-nested Palworld Level.sav at %s, got %q err=%v", levelSavPath, string(raw), err)
+	}
+	iniPath := filepath.Join(pal.DataDir, "Pal", "Saved", "Config", "LinuxServer", "GameUserSettings.ini")
+	iniRaw, err := os.ReadFile(iniPath)
+	if err != nil {
+		t.Fatalf("read GameUserSettings.ini: %v", err)
+	}
+	if !strings.Contains(string(iniRaw), "DedicatedServerName=ImportedWorld") {
+		t.Fatalf("expected DedicatedServerName=ImportedWorld in GameUserSettings.ini, got:\n%s", string(iniRaw))
+	}
+
+	// Verify existing GameUserSettings.ini updates DedicatedServerName in-place without losing other settings.
+	if err := os.WriteFile(iniPath, []byte("[/Script/Pal.PalGameLocalSettings]\nDedicatedServerName=OLD_SAVE_ID\nAudioVolume=0.5\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := env.svc.ImportWorld(env.ctx, actor, pal.ID, "palworld2.zip", bytes.NewReader(palZip)); err != nil {
+		t.Fatalf("re-import palworld world: %v", err)
+	}
+	iniRaw2, _ := os.ReadFile(iniPath)
+	if !strings.Contains(string(iniRaw2), "DedicatedServerName=ImportedWorld") || !strings.Contains(string(iniRaw2), "AudioVolume=0.5") || strings.Contains(string(iniRaw2), "OLD_SAVE_ID") {
+		t.Fatalf("unexpected updated GameUserSettings.ini:\n%s", string(iniRaw2))
+	}
+
+	// Dragonwilds import with wrapper dir SaveGames/MyWorld.sav.
+	dw, _, err := env.svc.DeployInstance(env.ctx, actor, core.DeployInstanceRequest{
+		HostID:           "local",
+		Slug:             "dw-imp",
+		GameID:           "dragonwilds",
+		Config:           map[string]string{"OWNER_ID": "eos-owner-2"},
+		StartAfterDeploy: true,
+	})
+	if err != nil {
+		t.Fatalf("deploy dragonwilds: %v", err)
+	}
+	dwZip := buildZipBytes(t, map[string]string{
+		"SaveGames/MyWorld.sav": "DW-WORLD-SAVE",
+	})
+	updatedDW, valDW, err := env.svc.ImportWorld(env.ctx, actor, dw.ID, "dw.zip", bytes.NewReader(dwZip))
+	if err != nil || !valDW.Valid {
+		t.Fatalf("import dragonwilds world: val=%+v err=%v", valDW, err)
+	}
+	if !strings.Contains(updatedDW.ConfigJSON, `"DefaultWorldName":"MyWorld"`) {
+		t.Fatalf("expected DefaultWorldName=MyWorld, got %s", updatedDW.ConfigJSON)
+	}
+	dwSavPath := filepath.Join(dw.DataDir, "RSDragonwilds", "Saved", "SaveGames", "MyWorld.sav")
+	if raw, err := os.ReadFile(dwSavPath); err != nil || string(raw) != "DW-WORLD-SAVE" {
+		t.Fatalf("expected un-nested Dragonwilds save at %s, got %q err=%v", dwSavPath, string(raw), err)
+	}
+}
+
+type hookOrderBackupDest struct {
+	core.BackupDestination
+	onSave func(req core.BackupSaveRequest) error
+}
+
+func (h *hookOrderBackupDest) Save(ctx context.Context, req core.BackupSaveRequest) (*core.BackupArtifact, error) {
+	if h.onSave != nil {
+		if err := h.onSave(req); err != nil {
+			return nil, err
+		}
+	}
+	return h.BackupDestination.Save(ctx, req)
+}
+
+func TestBackupQuiescencePostHooksDeferredAndTrackerReset(t *testing.T) {
+	env := setupTestEnv(t, 16384)
+	actor := core.Actor{Type: core.ActorWeb, ID: "admin"}
+
+	var backupStateAtSave string
+	var failSave bool
+	wrappedDest := &hookOrderBackupDest{
+		BackupDestination: env.backupDest,
+		onSave: func(req core.BackupSaveRequest) error {
+			if info, err := env.docker.Inspect(env.ctx, req.InstanceID); err == nil {
+				backupStateAtSave = info.State
+			}
+			if failSave {
+				return errors.New("simulated backup disk error")
+			}
+			return nil
+		},
+	}
+
+	// Build a service wired with wrappedDest to observe exact ordering.
+	svc, err := core.NewService(core.Dependencies{
+		Store:          env.store,
+		Docker:         env.docker,
+		Query:          env.query,
+		BackupDest:     wrappedDest,
+		Catalog:        env.catalog,
+		LogIngestor:    env.ingestor,
+		PlayerOverride: env.override,
+		DiskFreeFunc:   func(_ string) (uint64, uint64, error) { return 100 << 30, 80 << 30, nil },
+		ChownFunc:      func(_ string, _, _ int) error { return nil },
+		StartupTimeout: 500 * time.Millisecond,
+		HealthPollEvery: 5 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("new service: %v", err)
+	}
+
+	mc, _, err := svc.DeployInstance(env.ctx, actor, core.DeployInstanceRequest{
+		HostID:           "local",
+		Slug:             "mc-hooks",
+		GameID:           "minecraft",
+		Config:           map[string]string{"EULA": "TRUE"},
+		StartAfterDeploy: true,
+	})
+	if err != nil {
+		t.Fatalf("deploy mc: %v", err)
+	}
+
+	// 1. Live BackupInstance failure MUST still run post_backup_hooks (save-on) via defer!
+	failSave = true
+	env.docker.mu.Lock()
+	env.docker.execCmds = nil
+	env.docker.mu.Unlock()
+	if _, err := svc.BackupInstance(env.ctx, actor, mc.ID, core.BackupKindManual, "fail-test"); err == nil {
+		t.Fatal("expected BackupInstance to fail on simulated backup error")
+	}
+	failSave = false
+	env.docker.mu.Lock()
+	execs := append([][]string(nil), env.docker.execCmds...)
+	env.docker.mu.Unlock()
+	sawSaveOff, sawSaveOn := false, false
+	for _, cmd := range execs {
+		joined := strings.Join(cmd, " ")
+		if strings.Contains(joined, "save-off") {
+			sawSaveOff = true
+		}
+		if strings.Contains(joined, "save-on") {
+			sawSaveOn = true
+		}
+	}
+	if !sawSaveOff || !sawSaveOn {
+		t.Fatalf("expected both save-off and deferred save-on on backup error, got execs=%v", execs)
+	}
+
+	// 2. StopInstance must run docker.Stop BEFORE taking the pre-stop backup (state == "exited").
+	backupStateAtSave = ""
+	if err := svc.StopInstance(env.ctx, actor, mc.ID, true); err != nil {
+		t.Fatalf("StopInstance: %v", err)
+	}
+	if backupStateAtSave != "exited" {
+		t.Fatalf("expected pre-stop backup to run AFTER docker.Stop (state=exited), got state=%q", backupStateAtSave)
+	}
+
+	// 3. Dragonwilds log tailer passes non-zero Since and Stop/Restart reset the tracker.
+	dw, _, err := svc.DeployInstance(env.ctx, actor, core.DeployInstanceRequest{
+		HostID:           "local",
+		Slug:             "dw-reset",
+		GameID:           "dragonwilds",
+		Config:           map[string]string{"OWNER_ID": "eos-reset-1"},
+		StartAfterDeploy: true,
+	})
+	if err != nil {
+		t.Fatalf("deploy dw: %v", err)
+	}
+	waitUntil(t, 2*time.Second, func() bool {
+		env.docker.mu.Lock()
+		defer env.docker.mu.Unlock()
+		for _, opt := range env.docker.logOpts {
+			if opt.Follow && !opt.Since.IsZero() {
+				return true
+			}
+		}
+		return false
+	}, "expected maybeStartLogTailer to pass Follow=true and non-zero Since to docker.Logs")
+
+	env.ingestor.mu.Lock()
+	env.ingestor.resets = nil
+	env.ingestor.mu.Unlock()
+
+	if err := svc.RestartInstance(env.ctx, actor, dw.ID); err != nil {
+		t.Fatalf("RestartInstance dw: %v", err)
+	}
+	if err := svc.StopInstance(env.ctx, actor, dw.ID, true); err != nil {
+		t.Fatalf("StopInstance dw: %v", err)
+	}
+
+	env.ingestor.mu.Lock()
+	resets := append([]string(nil), env.ingestor.resets...)
+	env.ingestor.mu.Unlock()
+	if len(resets) < 2 || resets[0] != dw.ID || resets[1] != dw.ID {
+		t.Fatalf("expected PlayerTrackerResetter.Reset called on restart and stop for %s, got %v", dw.ID, resets)
 	}
 }

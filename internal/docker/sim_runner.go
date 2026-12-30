@@ -280,7 +280,11 @@ func (r *ProcessSimRunner) Deploy(ctx context.Context, req core.DeployRequest) (
 
 	digest := r.DefaultImageDigest
 	if digest == "" && spec.Image != "" {
-		digest = spec.Image + "@sha256:" + strings.Repeat("0", 64)
+		if strings.Contains(spec.Image, "@sha256:") {
+			digest = spec.Image
+		} else {
+			digest = spec.Image + "@sha256:" + strings.Repeat("0", 64)
+		}
 	}
 
 	inst := &simInstance{
@@ -598,6 +602,9 @@ func (r *ProcessSimRunner) PullImage(_ context.Context, image string) (string, e
 	if r.DefaultImageDigest != "" {
 		return r.DefaultImageDigest, nil
 	}
+	if strings.Contains(img, "@sha256:") {
+		return img, nil
+	}
 	return img + "@sha256:" + strings.Repeat("0", 64), nil
 }
 
@@ -636,7 +643,11 @@ func (r *ProcessSimRunner) getInstance(instanceID string) (*simInstance, error) 
 			}
 			digest := r.DefaultImageDigest
 			if digest == "" && spec.Image != "" {
-				digest = spec.Image + "@sha256:" + strings.Repeat("0", 64)
+				if strings.Contains(spec.Image, "@sha256:") {
+					digest = spec.Image
+				} else {
+					digest = spec.Image + "@sha256:" + strings.Repeat("0", 64)
+				}
 			}
 			loaded := &simInstance{
 				id:          instanceID,

@@ -658,3 +658,136 @@ func TestRestoreRejectsAdditionalEdgeCases(t *testing.T) {
 		}
 	})
 }
+
+func TestSave_DefaultExcludesAbsoluteSymlinksAndResilience(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	srcDir := filepath.Join(tmp, "source")
+	backupDir := filepath.Join(tmp, "backups")
+	restoreDir := filepath.Join(tmp, "restored")
+
+	if backup.DefaultMaxRestoreBytes != 16<<30 {
+		t.Fatalf("expected DefaultMaxRestoreBytes == 16 GiB, got %d", backup.DefaultMaxRestoreBytes)
+	}
+
+	// Create real save data + excluded SteamCMD/UE5 runtime dirs + absolute & escaping symlinks.
+	for _, rel := range []string{
+		"Pal/Saved/SaveGames/0/ImportedWorld",
+		"steamapps/downloading",
+		"steamapps/temp",
+		"Pal/Binaries/Linux",
+		"Engine/Binaries",
+		"linux64",
+		"Pal/Saved/Backup/local",
+	} {
+		if err := os.MkdirAll(filepath.Join(srcDir, rel), 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", rel, err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(srcDir, "Pal/Saved/SaveGames/0/ImportedWorld/Level.sav"), []byte("PAL-SAVE"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// Large files inside excluded directories should neither be archived nor count toward estimate.
+	bigJunk := bytes.Repeat([]byte("X"), 64*1024)
+	for _, rel := range []string{
+		"steamapps/downloading/dl.bin",
+		"steamapps/temp/tmp.bin",
+		"Pal/Binaries/Linux/PalServer",
+		"Engine/Binaries/engine.so",
+		"linux64/steamclient.so",
+		"Pal/Saved/Backup/local/old.zip",
+	} {
+		if err := os.WriteFile(filepath.Join(srcDir, rel), bigJunk, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Absolute symlink and escaping relative symlink must be skipped during Save() so Restore() succeeds!
+	if err := os.Symlink("/etc/hosts", filepath.Join(srcDir, "abs_link")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("../../outside", filepath.Join(srcDir, "escape_link")); err != nil {
+		t.Fatal(err)
+	}
+	// Safe internal relative symlink must still be preserved.
+	if err := os.Symlink("Level.sav", filepath.Join(srcDir, "Pal/Saved/SaveGames/0/ImportedWorld/Level.link")); err != nil {
+		t.Fatal(err)
+	}
+
+	dest := &backup.LocalDestination{
+		BaseDir: backupDir,
+		DiskSpaceFunc: func(_ string) (uint64, uint64, error) {
+			// Only 8 KiB free (enough for 8-byte PAL-SAVE, far less than 2x 384 KiB excluded junk).
+			return 16 * 1024, 8 * 1024, nil
+		},
+		ChownFunc: func(_ string, _, _ int) error { return nil },
+	}
+
+	art, err := dest.Save(ctx, core.BackupSaveRequest{
+		HostID:     "host-1",
+		InstanceID: "pal-1",
+		Kind:       core.BackupKindManual,
+		SourceDir:  srcDir,
+	})
+	if err != nil {
+		t.Fatalf("Save with excluded dirs and absolute symlinks failed: %v", err)
+	}
+
+	if err := dest.Restore(ctx, core.BackupRestoreRequest{
+		ArchivePath: art.Path,
+		TargetDir:   restoreDir,
+	}); err != nil {
+		t.Fatalf("Restore failed: %v", err)
+	}
+
+	gotSave, err := os.ReadFile(filepath.Join(restoreDir, "Pal/Saved/SaveGames/0/ImportedWorld/Level.sav"))
+	if err != nil || string(gotSave) != "PAL-SAVE" {
+		t.Fatalf("expected Level.sav restored, got %q err=%v", string(gotSave), err)
+	}
+	linkTarget, err := os.Readlink(filepath.Join(restoreDir, "Pal/Saved/SaveGames/0/ImportedWorld/Level.link"))
+	if err != nil || linkTarget != "Level.sav" {
+		t.Fatalf("expected safe relative symlink preserved, got %q err=%v", linkTarget, err)
+	}
+	for _, mustNotExist := range []string{
+		"steamapps/downloading",
+		"steamapps/temp",
+		"Pal/Binaries",
+		"Engine",
+		"linux64",
+		"Pal/Saved/Backup",
+		"abs_link",
+		"escape_link",
+	} {
+		if _, err := os.Lstat(filepath.Join(restoreDir, mustNotExist)); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("expected %q to be excluded/skipped, got stat err=%v", mustNotExist, err)
+		}
+	}
+
+	// Explicitly empty ExcludePaths disables default excludes.
+	destNoExcl := &backup.LocalDestination{
+		BaseDir:      backupDir,
+		ExcludePaths: []string{},
+		DiskSpaceFunc: func(_ string) (uint64, uint64, error) {
+			return 100 << 30, 50 << 30, nil
+		},
+		ChownFunc: func(_ string, _, _ int) error { return nil },
+	}
+	artAll, err := destNoExcl.Save(ctx, core.BackupSaveRequest{
+		HostID:     "host-1",
+		InstanceID: "pal-all",
+		Kind:       core.BackupKindManual,
+		SourceDir:  srcDir,
+	})
+	if err != nil {
+		t.Fatalf("Save with ExcludePaths=[] failed: %v", err)
+	}
+	restoreAll := filepath.Join(tmp, "restored-all")
+	if err := destNoExcl.Restore(ctx, core.BackupRestoreRequest{
+		ArchivePath: artAll.Path,
+		TargetDir:   restoreAll,
+	}); err != nil {
+		t.Fatalf("Restore all failed: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(restoreAll, "Engine/Binaries/engine.so")); err != nil {
+		t.Fatalf("expected Engine file included when ExcludePaths is empty slice, got err=%v", err)
+	}
+}

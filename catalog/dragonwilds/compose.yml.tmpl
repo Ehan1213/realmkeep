@@ -12,11 +12,24 @@ services:
     environment:
       PUID: {{ yamlQuote (printf "%d" .PUID) }}
       PGID: {{ yamlQuote (printf "%d" .PGID) }}
+{{- $hasGamePort := false }}
+{{- $hasBeaconPort := false }}
+{{- range .Ports }}
+{{- if and (eq .Purpose "game") (not $hasGamePort) }}
+{{- $hasGamePort = true }}
+      RSDW_PORT: {{ yamlQuote (printf "%d" .ContainerPort) }}
+{{- else if and (or (eq .Purpose "beacon") (eq .Purpose "query")) (not $hasBeaconPort) }}
+{{- $hasBeaconPort = true }}
+      RSDW_BEACON_PORT: {{ yamlQuote (printf "%d" .ContainerPort) }}
+{{- end }}
+{{- end }}
 {{- range .EnvPairs }}
+{{- if and (or (not $hasGamePort) (ne .Key "RSDW_PORT")) (or (not $hasBeaconPort) (ne .Key "RSDW_BEACON_PORT")) }}
       {{ .Key }}: {{ yamlQuote .Value }}
 {{- end }}
+{{- end }}
     volumes:
-      - {{ yamlQuote (printf "%s:/data" .DataDir) }}
+      - {{ yamlQuote (printf "%s:/home/steam/rsdw-dedicated" .DataDir) }}
 {{- if .MemLimit }}
     mem_limit: {{ yamlQuote .MemLimit }}
 {{- end }}

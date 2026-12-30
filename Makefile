@@ -4,19 +4,21 @@ BIN_DIR := bin
 DEV_DATA_DIR ?= $(CURDIR)/.dev-data
 LISTEN_ADDR ?= 127.0.0.1:8080
 
-.PHONY: help build build-dummy dev dev-dummy dummy-image test-unit test-e2e tidy fmt vet clean
+.PHONY: help build build-dummy dev dev-dummy dummy-image test-unit test-e2e test-iso test-real-games tidy fmt vet clean
 
 help:
 	@echo "realmkeep targets:"
-	@echo "  make test-unit    Run fast unit tests with race detector"
-	@echo "  make test-e2e     Build dummy-game and run Tier 2 E2E test suite"
-	@echo "  make dev          Run realmkeep daemon locally against $(DEV_DATA_DIR)"
-	@echo "  make dev-dummy    Run dummy-game simulator locally on :8212"
-	@echo "  make build        Build $(BIN_DIR)/realmkeep and $(BIN_DIR)/dummy-game"
-	@echo "  make dummy-image  Build realmkeep/dummy-game:dev container image"
-	@echo "  make vet          Run go vet across all packages"
-	@echo "  make fmt          Format Go source files"
-	@echo "  make clean        Remove build outputs and local dev data"
+	@echo "  make test-unit        Run fast unit tests with race detector"
+	@echo "  make test-e2e         Build dummy-game and run Tier 2 E2E test suite"
+	@echo "  make test-iso         Run Tier 3 Ubuntu Autoinstall QEMU/KVM ISO E2E harness"
+	@echo "  make test-real-games  Run Tier 5 real-game container smoke tests (REALMKEEP_SMOKE_GAMES)"
+	@echo "  make dev              Run realmkeep daemon locally against $(DEV_DATA_DIR)"
+	@echo "  make dev-dummy        Run dummy-game simulator locally on :8212"
+	@echo "  make build            Build $(BIN_DIR)/realmkeep and $(BIN_DIR)/dummy-game"
+	@echo "  make dummy-image      Build realmkeep/dummy-game:dev container image"
+	@echo "  make vet              Run go vet across all packages"
+	@echo "  make fmt              Format Go source files"
+	@echo "  make clean            Remove build outputs and local dev data"
 
 build:
 	@mkdir -p $(BIN_DIR)
@@ -45,6 +47,12 @@ test-unit:
 
 test-e2e: build-dummy
 	$(GO) test -race -count=1 -tags=e2e ./e2e/...
+
+test-iso:
+	bash dev/qemu/test-iso.sh
+
+test-real-games:
+	$(GO) test -v -count=1 -timeout=20m -tags=realgames ./e2e/...
 
 tidy:
 	$(GO) mod tidy
