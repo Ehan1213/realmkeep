@@ -4,14 +4,15 @@ BIN_DIR := bin
 DEV_DATA_DIR ?= $(CURDIR)/.dev-data
 LISTEN_ADDR ?= 127.0.0.1:8080
 
-.PHONY: help build build-dummy dev dev-dummy dummy-image test-unit test-e2e test-iso test-real-games tidy fmt vet clean
+.PHONY: help build build-dummy dev dev-dummy dummy-image test-unit test-e2e test-iso test-real-games test-discord-live tidy fmt vet clean
 
 help:
 	@echo "realmkeep targets:"
-	@echo "  make test-unit        Run fast unit tests with race detector"
-	@echo "  make test-e2e         Build dummy-game and run Tier 2 E2E test suite"
-	@echo "  make test-iso         Run Tier 3 Ubuntu Autoinstall QEMU/KVM ISO E2E harness"
-	@echo "  make test-real-games  Run Tier 5 real-game container smoke tests (REALMKEEP_SMOKE_GAMES)"
+	@echo "  make test-unit         Run fast unit tests with race detector"
+	@echo "  make test-e2e          Build dummy-game and run Tier 2 E2E test suite"
+	@echo "  make test-iso          Run Tier 3 Ubuntu Autoinstall QEMU/KVM ISO E2E harness"
+	@echo "  make test-real-games   Run Tier 5 real-game container smoke tests (REALMKEEP_SMOKE_GAMES)"
+	@echo "  make test-discord-live Run live Discord dev-guild integration test (loads .env.local)"
 	@echo "  make dev              Run realmkeep daemon locally against $(DEV_DATA_DIR)"
 	@echo "  make dev-dummy        Run dummy-game simulator locally on :8212"
 	@echo "  make build            Build $(BIN_DIR)/realmkeep and $(BIN_DIR)/dummy-game"
@@ -53,6 +54,9 @@ test-iso:
 
 test-real-games:
 	$(GO) test -v -count=1 -timeout=20m -tags=realgames ./e2e/...
+
+test-discord-live:
+	$(GO) test -v -count=1 -timeout=3m -tags=discordlive ./internal/discord/...
 
 tidy:
 	$(GO) mod tidy

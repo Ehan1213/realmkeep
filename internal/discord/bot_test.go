@@ -1011,7 +1011,7 @@ func TestNotifierSendAlerts(t *testing.T) {
 
 func TestBotStartRefreshFailureDoesNotDeadlock(t *testing.T) {
 	env := newTestEnv(t, 8192)
-	env.sess.pinErr = errors.New("missing MANAGE_MESSAGES permission")
+	env.sess.sendErr = errors.New("channel unreachable")
 
 	done := make(chan error, 1)
 	go func() {
@@ -1026,6 +1026,16 @@ func TestBotStartRefreshFailureDoesNotDeadlock(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("Bot.Start deadlocked in Stop() waiting on unstarted refreshLoop")
 	}
+}
+
+func TestBotStartIgnoresMissingPinPermissions(t *testing.T) {
+	env := newTestEnv(t, 8192)
+	env.sess.pinErr = errors.New(`HTTP 403 Forbidden, {"message": "Missing Permissions", "code": 50013}`)
+
+	if err := env.bot.Start(env.ctx); err != nil {
+		t.Fatalf("expected Start to succeed despite missing pin permissions, got: %v", err)
+	}
+	defer func() { _ = env.bot.Stop() }()
 }
 
 func TestBotRBACEdgeCases_MissingMemberAndEmptyRoleConfig(t *testing.T) {

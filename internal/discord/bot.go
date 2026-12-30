@@ -285,11 +285,23 @@ func (b *Bot) RefreshStatus(ctx context.Context) error {
 		b.mu.Lock()
 		b.statusMsgID = sent.ID
 		b.mu.Unlock()
-		if err := sess.ChannelMessagePin(cfg.StatusChannelID, sent.ID); err != nil {
+		if err := sess.ChannelMessagePin(cfg.StatusChannelID, sent.ID); err != nil && !isDiscordMissingPermissions(err) {
 			return fmt.Errorf("pin status message %s: %w", sent.ID, err)
 		}
 	}
 	return nil
+}
+
+func isDiscordMissingPermissions(err error) bool {
+	if err == nil {
+		return false
+	}
+	var restErr *discordgo.RESTError
+	if errors.As(err, &restErr) && restErr.Message != nil && restErr.Message.Code == discordgo.ErrCodeMissingPermissions {
+		return true
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "missing permissions") || strings.Contains(msg, "50013")
 }
 
 func (b *Bot) refreshLoop(ctx context.Context, interval time.Duration, done chan struct{}) {
