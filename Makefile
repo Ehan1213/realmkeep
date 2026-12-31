@@ -85,7 +85,7 @@ gitleaks:
 	@if command -v $(GITLEAKS) >/dev/null 2>&1; then \
 		$(GITLEAKS) detect --source . --no-banner --redact; \
 	else \
-		$(GO) run github.com/gitleaks/gitleaks/v8@latest detect --source . --no-banner --redact; \
+		$(GO) run github.com/zricethezav/gitleaks/v8@latest detect --source . --no-banner --redact; \
 	fi
 
 sec-check: vulncheck gitleaks
