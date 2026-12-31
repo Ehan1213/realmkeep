@@ -53,19 +53,147 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Check if previous release ISO can be reused
+        id: check_reuse
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          python3 - <<'PY'
+          import glob, hashlib, json, os, re, subprocess, urllib.request
+
+          def compute_template_sha256():
+              h = hashlib.sha256()
+              files = sorted(
+                  p for p in glob.glob("internal/iso/*.go")
+                  if not p.endswith("_test.go")
+              )
+              for p in files:
+                  h.update(p.encode("utf-8") + b"\0")
+                  with open(p, "rb") as f:
+                      h.update(f.read())
+              return h.hexdigest()
+
+          def fetch_latest_ubuntu_sha256():
+              url = "https://releases.ubuntu.com/24.04/SHA256SUMS"
+              with urllib.request.urlopen(url, timeout=15) as resp:
+                  body = resp.read().decode("utf-8", errors="replace")
+              best_patch = -1
+              best_sha = ""
+              pat = re.compile(r"^([0-9a-fA-F]{64})\s+\*?ubuntu-24\.04\.(\d+)-live-server-amd64\.iso$")
+              for line in body.splitlines():
+                  m = pat.match(line.strip())
+                  if m:
+                      patch = int(m.group(2))
+                      if patch > best_patch:
+                          best_patch = patch
+                          best_sha = m.group(1).lower()
+              return best_sha
+
+          template_sha = compute_template_sha256()
+          try:
+              ubuntu_sha = fetch_latest_ubuntu_sha256()
+          except Exception as e:
+              print(f"Warning: could not fetch Ubuntu SHA256SUMS: {e}")
+              ubuntu_sha = ""
+
+          print(f"ubuntu_sha256={ubuntu_sha}")
+          print(f"iso_template_sha256={template_sha}")
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"ubuntu_sha256={ubuntu_sha}\n")
+              out.write(f"iso_template_sha256={template_sha}\n")
+
+          current_tag = os.environ["GITHUB_REF_NAME"]
+          repo = os.environ["GITHUB_REPOSITORY"]
+          reused = False
+
+          if ubuntu_sha:
+              try:
+                  raw = subprocess.check_output(
+                      ["gh", "api", f"repos/{repo}/releases?per_page=10"],
+                      text=True,
+                  )
+                  releases = json.loads(raw)
+              except Exception as e:
+                  print(f"Warning: could not list previous releases: {e}")
+                  releases = []
+
+              for rel in releases:
+                  tag = rel.get("tag_name", "")
+                  if not tag or tag == current_tag or rel.get("draft"):
+                      continue
+                  manifest_asset = next(
+                      (a for a in rel.get("assets", []) if a.get("name") == "realmkeep-installer.iso.json"),
+                      None,
+                  )
+                  if not manifest_asset:
+                      continue
+                  try:
+                      with urllib.request.urlopen(manifest_asset["browser_download_url"], timeout=15) as resp:
+                          prev = json.loads(resp.read().decode("utf-8"))
+                  except Exception as e:
+                      print(f"Skipping {tag}: failed to fetch manifest: {e}")
+                      continue
+
+                  if (
+                      prev.get("ubuntu_sha256") == ubuntu_sha
+                      and prev.get("iso_template_sha256") == template_sha
+                      and prev.get("parts")
+                  ):
+                      parts = []
+                      for p in prev["parts"]:
+                          part_copy = dict(p)
+                          if not part_copy.get("url"):
+                              part_copy["url"] = f"https://github.com/{repo}/releases/download/{tag}/{part_copy['name']}"
+                          parts.append(part_copy)
+                      reused_manifest = {
+                          "version": current_tag,
+                          "filename": prev.get("filename", "realmkeep-installer.iso"),
+                          "size": prev["size"],
+                          "sha256": prev["sha256"],
+                          "ubuntu_sha256": ubuntu_sha,
+                          "iso_template_sha256": template_sha,
+                          "parts": parts,
+                      }
+                      with open("realmkeep-installer.iso.json", "w", encoding="utf-8") as f:
+                          json.dump(reused_manifest, f, indent=2)
+                          f.write("\n")
+                      with open("realmkeep-installer.iso.sha256", "w", encoding="utf-8") as f:
+                          f.write(f"{prev['sha256']}  {reused_manifest['filename']}\n")
+                      print(f"Reusing ISO parts from {tag} (Ubuntu + internal/iso unchanged)!")
+                      reused = True
+                      break
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"reused={'true' if reused else 'false'}\n")
+          PY
+
+      - name: Free runner disk space for ISO build
+        if: steps.check_reuse.outputs.reused != 'true'
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h /
+
       - name: Set up Go
+        if: steps.check_reuse.outputs.reused != 'true'
         uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
           cache: true
 
       - name: Install xorriso
+        if: steps.check_reuse.outputs.reused != 'true'
         run: sudo apt-get update && sudo apt-get install -y xorriso
 
       - name: Build and split pre-built unattended installer ISO
+        if: steps.check_reuse.outputs.reused != 'true'
+        env:
+          UBUNTU_SHA256: ${{ steps.check_reuse.outputs.ubuntu_sha256 }}
+          ISO_TEMPLATE_SHA256: ${{ steps.check_reuse.outputs.iso_template_sha256 }}
         run: |
           go build -trimpath -ldflags="-s -w -X main.version=${GITHUB_REF_NAME}" -o bin/realmkeep ./cmd/realmkeep
           ./bin/realmkeep usb --out realmkeep-installer.iso --no-flash --no-wait
+          rm -rf "${HOME}/.cache/realmkeep"
           sha256sum realmkeep-installer.iso > realmkeep-installer.iso.sha256
           split -b 1800M -d -a 2 realmkeep-installer.iso realmkeep-installer.iso.part
           python3 - <<'PY'
@@ -79,32 +207,46 @@ jobs:
               return h.hexdigest()
 
           iso_name = "realmkeep-installer.iso"
+          repo = os.environ["GITHUB_REPOSITORY"]
+          tag = os.environ["GITHUB_REF_NAME"]
           parts = []
           for p in sorted(glob.glob(f"{iso_name}.part*")):
+              name = os.path.basename(p)
               parts.append({
-                  "name": os.path.basename(p),
+                  "name": name,
                   "size": os.path.getsize(p),
                   "sha256": file_sha256(p),
+                  "url": f"https://github.com/{repo}/releases/download/{tag}/{name}",
               })
 
           manifest = {
-              "version": os.environ["GITHUB_REF_NAME"],
+              "version": tag,
               "filename": iso_name,
               "size": os.path.getsize(iso_name),
               "sha256": file_sha256(iso_name),
+              "ubuntu_sha256": os.environ.get("UBUNTU_SHA256", ""),
+              "iso_template_sha256": os.environ.get("ISO_TEMPLATE_SHA256", ""),
               "parts": parts,
           }
           with open(f"{iso_name}.json", "w", encoding="utf-8") as f:
               json.dump(manifest, f, indent=2)
               f.write("\n")
           PY
+          rm -f realmkeep-installer.iso
 
-      - name: Upload split installer ISO assets to GitHub Release
+      - name: Upload installer ISO assets to GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          gh release upload "${GITHUB_REF_NAME}" \
-            realmkeep-installer.iso.json \
-            realmkeep-installer.iso.sha256 \
-            realmkeep-installer.iso.part* \
-            --clobber
+          if [[ "${{ steps.check_reuse.outputs.reused }}" == "true" ]]; then
+            gh release upload "${GITHUB_REF_NAME}" \
+              realmkeep-installer.iso.json \
+              realmkeep-installer.iso.sha256 \
+              --clobber
+          else
+            gh release upload "${GITHUB_REF_NAME}" \
+              realmkeep-installer.iso.json \
+              realmkeep-installer.iso.sha256 \
+              realmkeep-installer.iso.part* \
+              --clobber
+          fi

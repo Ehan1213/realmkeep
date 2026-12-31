@@ -293,6 +293,25 @@ func TestISOManifestValidate(t *testing.T) {
 			},
 			wantErr: true,
 		},
+		{
+			name: "invalid part url scheme",
+			m: ISOManifest{
+				Filename: "realmkeep-installer.iso",
+				Size:     100,
+				SHA256:   goodHash,
+				Parts:    []ISOPart{{Name: "p0", Size: 100, SHA256: goodHash, URL: "file:///etc/passwd"}},
+			},
+			wantErr: true,
+		},
+		{
+			name: "valid explicit part url",
+			m: ISOManifest{
+				Filename: "realmkeep-installer.iso",
+				Size:     100,
+				SHA256:   goodHash,
+				Parts:    []ISOPart{{Name: "p0", Size: 100, SHA256: goodHash, URL: "https://github.com/Ehan1213/realmkeep/releases/download/v1.0.0/p0"}},
+			},
+		},
 	}
 
 	for _, tc := range cases {
@@ -302,5 +321,54 @@ func TestISOManifestValidate(t *testing.T) {
 				t.Fatalf("Validate() err=%v, wantErr=%v", err, tc.wantErr)
 			}
 		})
+	}
+}
+
+func TestDownloadPrebuiltISO_ExplicitPartURLs(t *testing.T) {
+	part0 := bytes.Repeat([]byte("X"), 4096)
+	part1 := bytes.Repeat([]byte("Y"), 2048)
+	full := append(append([]byte(nil), part0...), part1...)
+
+	var srv *httptest.Server
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1.0.1/realmkeep-installer.iso.json":
+			m := ISOManifest{
+				Version:           "v1.0.1",
+				Filename:          "realmkeep-installer.iso",
+				Size:              int64(len(full)),
+				SHA256:            sha256Hex(full),
+				UbuntuSHA256:      strings.Repeat("1", 64),
+				ISOTemplateSHA256: strings.Repeat("2", 64),
+				Parts: []ISOPart{
+					{Name: "realmkeep-installer.iso.part00", Size: int64(len(part0)), SHA256: sha256Hex(part0), URL: srv.URL + "/v1.0.0/realmkeep-installer.iso.part00"},
+					{Name: "realmkeep-installer.iso.part01", Size: int64(len(part1)), SHA256: sha256Hex(part1), URL: srv.URL + "/v1.0.0/realmkeep-installer.iso.part01"},
+				},
+			}
+			_ = json.NewEncoder(w).Encode(m)
+		case "/v1.0.0/realmkeep-installer.iso.part00":
+			_, _ = w.Write(part0)
+		case "/v1.0.0/realmkeep-installer.iso.part01":
+			_, _ = w.Write(part1)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	dest := filepath.Join(t.TempDir(), "realmkeep-installer.iso")
+	cached, err := DownloadPrebuiltISOFn(context.Background(), srv.URL+"/v1.0.1/realmkeep-installer.iso.json", dest, nil)
+	if err != nil {
+		t.Fatalf("DownloadPrebuiltISOFn failed: %v", err)
+	}
+	if cached {
+		t.Fatal("expected cached=false on first download")
+	}
+	got, err := os.ReadFile(dest)
+	if err != nil {
+		t.Fatalf("read assembled ISO: %v", err)
+	}
+	if !bytes.Equal(got, full) {
+		t.Fatal("assembled ISO payload mismatch")
 	}
 }

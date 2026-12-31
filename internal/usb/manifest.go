@@ -26,15 +26,18 @@ type ISOPart struct {
 	Name   string `json:"name"`
 	Size   int64  `json:"size"`
 	SHA256 string `json:"sha256"`
+	URL    string `json:"url,omitempty"`
 }
 
 // ISOManifest describes a split pre-built installer ISO published on GitHub Releases.
 type ISOManifest struct {
-	Version  string    `json:"version"`
-	Filename string    `json:"filename"`
-	Size     int64     `json:"size"`
-	SHA256   string    `json:"sha256"`
-	Parts    []ISOPart `json:"parts"`
+	Version           string    `json:"version"`
+	Filename          string    `json:"filename"`
+	Size              int64     `json:"size"`
+	SHA256            string    `json:"sha256"`
+	UbuntuSHA256      string    `json:"ubuntu_sha256,omitempty"`
+	ISOTemplateSHA256 string    `json:"iso_template_sha256,omitempty"`
+	Parts             []ISOPart `json:"parts"`
 }
 
 // Validate checks that m is well-formed, safe to assemble, and has consistent sizes and hashes.
@@ -70,6 +73,12 @@ func (m *ISOManifest) Validate() error {
 		}
 		if !isValidSHA256Hex(p.SHA256) {
 			return fmt.Errorf("ISO manifest part %q has invalid sha256 %q", p.Name, p.SHA256)
+		}
+		if rawURL := strings.TrimSpace(p.URL); rawURL != "" {
+			u, err := url.Parse(rawURL)
+			if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Host == "" {
+				return fmt.Errorf("ISO manifest part %q has invalid url %q", p.Name, p.URL)
+			}
 		}
 		sum += p.Size
 	}
@@ -267,10 +276,14 @@ func DownloadPrebuiltISOFn(ctx context.Context, downloadURL, destPath string, pr
 	}
 
 	for _, part := range manifest.Parts {
-		partURL, err := manifestPartURL(downloadURL, part.Name)
-		if err != nil {
-			cleanup()
-			return false, err
+		partURL := strings.TrimSpace(part.URL)
+		if partURL == "" {
+			var err error
+			partURL, err = manifestPartURL(downloadURL, part.Name)
+			if err != nil {
+				cleanup()
+				return false, err
+			}
 		}
 		if err := streamManifestPart(ctx, partURL, part, f, fullHasher, buf, &totalWritten, manifest.Size, report); err != nil {
 			cleanup()
