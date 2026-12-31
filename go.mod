@@ -1,6 +1,6 @@
 module github.com/Ehan1213/realmkeep
 
-go 1.26.3
+go 1.26.12
 
 require (
 	filippo.io/age v1.4.0
