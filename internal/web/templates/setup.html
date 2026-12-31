@@ -1,47 +1,49 @@
 {{define "title"}}First-Boot Setup — realmkeep{{end}}
 {{define "content"}}
 <div class="card">
-  <h2>realmkeep Setup Wizard</h2>
+  <h2>Welcome to realmkeep</h2>
+  <p class="muted" style="margin-top:0;">Let's get your game server PC ready in 4 quick steps.</p>
   <div class="steps">
-    <span class="step-pill {{if eq .Step 1}}active{{end}}">1. Admin Password</span>
-    <span class="step-pill {{if eq .Step 2}}active{{end}}">2. Hardware &amp; Storage</span>
-    <span class="step-pill {{if eq .Step 3}}active{{end}}">3. Network &amp; Access</span>
-    <span class="step-pill {{if eq .Step 4}}active{{end}}">4. Host Provisioning</span>
+    <span class="step-pill {{if eq .Step 1}}active{{end}}">1. Password</span>
+    <span class="step-pill {{if eq .Step 2}}active{{end}}">2. Your PC</span>
+    <span class="step-pill {{if eq .Step 3}}active{{end}}">3. Friends &amp; Network</span>
+    <span class="step-pill {{if eq .Step 4}}active{{end}}">4. Ready!</span>
   </div>
 
   {{if eq .Step 1}}
   <form method="post" action="/setup">
     <input type="hidden" name="step" value="1">
-    <h3>Step 1: Create Administrator Password</h3>
-    <p class="muted">This password protects the embedded control panel via bcrypt and signed HttpOnly sessions.</p>
+    <h3>Step 1: Create Your Admin Password</h3>
+    <p class="muted">You'll use this password to log in and manage your game servers from any phone or computer on your network.</p>
     <div class="field">
-      <label for="password">Administrator Password</label>
+      <label for="password">Password</label>
       <input id="password" name="password" type="password" autocomplete="new-password" required>
     </div>
     <div class="field">
       <label for="confirm_password">Confirm Password</label>
-      <input id="confirm_password" name="confirm_password" type="password" autocomplete="new-password">
+      <input id="confirm_password" name="confirm_password" type="password" autocomplete="new-password" required>
     </div>
     <button class="btn primary" type="submit">Save Password &amp; Continue</button>
   </form>
   {{else if eq .Step 2}}
-  <h3>Step 2: Hardware Profile &amp; Storage Tiers</h3>
+  <h3>Step 2: Confirm Your Hardware</h3>
+  <p class="muted">We automatically detected your PC's specs and picked the best folders for your game worlds and backups.</p>
   {{if .Profile}}
   <div class="alert">
-    <strong>Detected Host:</strong> {{.Profile.Hostname}} ({{.Profile.OSVersion}}) — {{.Profile.CPUModel}} ({{.Profile.CPUCores}} cores, {{.Profile.RAMTotalMB}} MB RAM)
+    <strong>Detected PC:</strong> {{.Profile.Hostname}} ({{.Profile.OSVersion}}) — {{.Profile.CPUModel}} ({{.Profile.CPUCores}} cores, {{formatMB .Profile.RAMTotalMB}} RAM)
     {{if .Recommendation}}
-    <br><span class="muted">Usable Game RAM: {{.Recommendation.UsableGameRAMMB}} MB (OS Reserve: {{.Recommendation.OSReserveRAMMB}} MB)</span>
+    <br><span class="muted">Available for game servers: {{formatMB .Recommendation.UsableGameRAMMB}} ({{formatMB .Recommendation.OSReserveRAMMB}} reserved for the OS)</span>
     {{end}}
   </div>
   {{if .Profile.BlockDevices}}
   <table style="margin-bottom: 1rem;">
-    <thead><tr><th>Device</th><th>Type</th><th>Size</th><th>Mount</th></tr></thead>
+    <thead><tr><th>Drive</th><th>Type</th><th>Size</th><th>Location</th></tr></thead>
     <tbody>
       {{range .Profile.BlockDevices}}
       <tr>
         <td class="mono">{{.Path}}</td>
         <td>{{if .Rotational}}HDD{{else}}SSD/NVMe{{end}} ({{.Transport}})</td>
-        <td>{{.SizeBytes}} B</td>
+        <td>{{formatGiB .SizeBytes}}</td>
         <td class="mono">{{.MountPoint}}</td>
       </tr>
       {{end}}
@@ -52,44 +54,57 @@
   <form method="post" action="/setup">
     <input type="hidden" name="step" value="2">
     <div class="field">
-      <label for="host_name">Host Display Name</label>
+      <label for="host_name">Name for this Server PC</label>
       <input id="host_name" name="host_name" type="text" value="{{.HostName}}" required>
     </div>
-    <div class="field">
-      <label for="data_path">Active World / Game Data Path (Fast SSD/NVMe)</label>
-      <input id="data_path" name="data_path" type="text" value="{{.DataPath}}" required>
-    </div>
-    <div class="field">
-      <label for="backup_path">Backup Archive Path (HDD or Secondary Tier)</label>
-      <input id="backup_path" name="backup_path" type="text" value="{{.BackupPath}}" required>
-    </div>
-    <button class="btn primary" type="submit">Save Storage &amp; Continue</button>
+    <details style="margin-bottom: 1rem;">
+      <summary class="muted" style="cursor:pointer; font-weight:600; margin-bottom:0.5rem;">Advanced: Storage Folders (auto-configured)</summary>
+      <div class="field">
+        <label for="data_path">Game Worlds Folder (Fast SSD/NVMe)</label>
+        <input id="data_path" name="data_path" type="text" value="{{.DataPath}}" required>
+      </div>
+      <div class="field">
+        <label for="backup_path">Backups Folder (Secondary HDD or SSD)</label>
+        <input id="backup_path" name="backup_path" type="text" value="{{.BackupPath}}" required>
+      </div>
+    </details>
+    <button class="btn primary" type="submit">Looks Good — Continue</button>
   </form>
   {{else if eq .Step 3}}
-  <h3>Step 3: Network, DDNS &amp; Tailscale</h3>
+  <h3>Step 3: How Friends Will Connect (Optional)</h3>
+  <p class="muted">Not sure? Leave these blank and click Continue — you can always configure a domain, Tailscale, Playit.gg (zero port-forwarding), or router port-forwarding later on the Network page.</p>
   <form method="post" action="/setup">
     <input type="hidden" name="step" value="3">
     <div class="field">
-      <label for="ddns_domain">DDNS / Public Domain (Optional)</label>
+      <label for="ddns_domain">Custom Domain / DDNS (Optional)</label>
       <input id="ddns_domain" name="ddns_domain" type="text" value="{{.DDNSDomain}}" placeholder="play.example.com">
+      <span class="help">If you own a domain or DuckDNS address pointing to your home IP, enter it here so Join Cards show it automatically.</span>
     </div>
     <div class="field">
-      <label><input type="checkbox" name="tailscale_enabled" value="true" {{if .TailscaleEnabled}}checked{{end}}> Enable Tailscale overlay access</label>
+      <label><input type="checkbox" name="tailscale_enabled" value="true" {{if .TailscaleEnabled}}checked{{end}}> Use Tailscale private VPN (no router port-forwarding needed)</label>
+    </div>
+    <div class="field">
+      <label for="tailscale_auth_key">Tailscale Auth Key (Optional)</label>
+      <input id="tailscale_auth_key" name="tailscale_auth_key" type="password" value="" placeholder="{{if .TailscaleAuthKeySet}}Saved (paste new key to replace){{else}}tskey-auth-...{{end}}" autocomplete="off">
+      <span class="help">Generate a reusable key in the Tailscale Admin Console. When set, Step 4's security setup automatically joins this PC to your Tailnet.</span>
     </div>
     <div class="field">
       <label for="tailscale_ip">Tailscale IP (Optional)</label>
       <input id="tailscale_ip" name="tailscale_ip" type="text" value="{{.TailscaleIP}}" placeholder="100.x.y.z">
     </div>
-    <button class="btn primary" type="submit">Save Network &amp; Continue</button>
+    <div class="alert" style="margin-bottom:1rem;">
+      <strong>Don't want to touch your router?</strong> After setup, open the <strong>Network</strong> page to enable <strong>Playit.gg</strong> (one-click public game tunnel) or <strong>Tailscale</strong>.
+    </div>
+    <button class="btn primary" type="submit">Save &amp; Continue</button>
   </form>
   {{else}}
-  <h3>Step 4: Disposable Loopback Ansible Provisioning</h3>
-  <p class="muted">Run host hardening (UFW, DOCKER-USER chain, Docker log caps, storage permissions) or finish setup.</p>
+  <h3>Step 4: Secure Your Server &amp; Launch!</h3>
+  <p class="muted">Run our one-click security setup to lock down the firewall and cap log sizes, then open your dashboard to launch Minecraft, Palworld, or Dragonwilds.</p>
   <form method="post" action="/setup/provision" class="inline">
-    <button class="btn primary" type="submit">Run Host Provisioning</button>
+    <button class="btn primary" type="submit">Run Security Setup</button>
   </form>
   <form method="post" action="/setup/complete" class="inline">
-    <button class="btn" type="submit">Complete Setup &amp; Open Dashboard</button>
+    <button class="btn" type="submit">Open Dashboard &amp; Deploy a Game</button>
   </form>
   {{if and .ProvisionRunID (not .ProvisionDone)}}
   <div style="margin-top: 1rem;">

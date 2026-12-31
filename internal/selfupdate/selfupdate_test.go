@@ -284,3 +284,174 @@ func TestApplyRollsBackOnHealthzFailure(t *testing.T) {
 		t.Fatalf("final binary = %q, want rolled-back %q", finalBin, oldContent)
 	}
 }
+
+func TestApplyDelegatesToDetachedHelperFunc(t *testing.T) {
+	tmp := t.TempDir()
+	binPath := filepath.Join(tmp, "realmkeep")
+	oldContent := []byte("realmkeep-v1.0.0")
+	newContent := []byte("realmkeep-v1.2.0-detached")
+	if err := os.WriteFile(binPath, oldContent, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	sum := sha256.Sum256(newContent)
+	sumHex := hex.EncodeToString(sum[:])
+
+	var srv *httptest.Server
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/repos/Ehan1213/realmkeep/releases/latest":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"tag_name": "v1.2.0",
+				"assets": []map[string]string{
+					{"name": "realmkeep-linux-amd64", "browser_download_url": srv.URL + "/dl/realmkeep-linux-amd64"},
+					{"name": "SHA256SUMS", "browser_download_url": srv.URL + "/dl/SHA256SUMS"},
+				},
+			})
+		case "/dl/SHA256SUMS":
+			fmt.Fprintf(w, "%s  realmkeep-linux-amd64\n", sumHex)
+		case "/dl/realmkeep-linux-amd64":
+			_, _ = w.Write(newContent)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	var helperCalled bool
+	var gotBinArg, gotBakArg string
+	var restartCalled bool
+	u := &Updater{
+		CurrentVersion: "v1.0.0",
+		BaseURL:        srv.URL,
+		BinaryPath:     binPath,
+		HealthzURL:     srv.URL + "/healthz",
+		OS:             "linux",
+		Arch:           "amd64",
+		RestartFunc: func(_ context.Context) error {
+			restartCalled = true
+			return nil
+		},
+		DetachedHelperFunc: func(_ context.Context, binaryPath, backupPath string) error {
+			helperCalled = true
+			gotBinArg = binaryPath
+			gotBakArg = backupPath
+			return nil
+		},
+	}
+
+	if err := u.Apply(context.Background()); err != nil {
+		t.Fatalf("Apply with DetachedHelperFunc failed: %v", err)
+	}
+	if !helperCalled {
+		t.Fatalf("expected DetachedHelperFunc to be invoked")
+	}
+	if restartCalled {
+		t.Fatalf("RestartFunc must not be invoked in-process when DetachedHelperFunc is set")
+	}
+	if gotBinArg != binPath || gotBakArg != binPath+".bak" {
+		t.Fatalf("unexpected helper args: bin=%q bak=%q", gotBinArg, gotBakArg)
+	}
+	gotBin, _ := os.ReadFile(binPath)
+	if string(gotBin) != string(newContent) {
+		t.Fatalf("expected swapped binary %q, got %q", newContent, gotBin)
+	}
+	gotBak, _ := os.ReadFile(binPath + ".bak")
+	if string(gotBak) != string(oldContent) {
+		t.Fatalf("expected backup binary %q, got %q", oldContent, gotBak)
+	}
+}
+
+func TestVerifyAndRollbackSuccessRemovesBackup(t *testing.T) {
+	tmp := t.TempDir()
+	binPath := filepath.Join(tmp, "realmkeep")
+	bakPath := binPath + ".bak"
+	if err := os.WriteFile(binPath, []byte("new-bin"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(bakPath, []byte("old-bin"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	var healthy atomic.Bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/healthz" && healthy.Load() {
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		http.Error(w, "unhealthy", http.StatusServiceUnavailable)
+	}))
+	defer srv.Close()
+
+	var restarts int
+	u := &Updater{
+		CurrentVersion:  "v1.0.0",
+		HealthzURL:      srv.URL + "/healthz",
+		HealthTimeout:   2 * time.Second,
+		HealthPollEvery: 20 * time.Millisecond,
+		RestartFunc: func(_ context.Context) error {
+			restarts++
+			healthy.Store(true)
+			return nil
+		},
+	}
+
+	if err := u.VerifyAndRollback(context.Background(), binPath, bakPath); err != nil {
+		t.Fatalf("VerifyAndRollback success failed: %v", err)
+	}
+	if restarts != 1 {
+		t.Fatalf("expected 1 restart, got %d", restarts)
+	}
+	if _, err := os.Stat(bakPath); !os.IsNotExist(err) {
+		t.Fatalf("expected backup %q to be removed on success, stat err=%v", bakPath, err)
+	}
+	gotBin, _ := os.ReadFile(binPath)
+	if string(gotBin) != "new-bin" {
+		t.Fatalf("expected new binary intact, got %q", gotBin)
+	}
+}
+
+func TestVerifyAndRollbackRestoresBackupOnFailure(t *testing.T) {
+	tmp := t.TempDir()
+	binPath := filepath.Join(tmp, "realmkeep")
+	bakPath := binPath + ".bak"
+	if err := os.WriteFile(binPath, []byte("broken-bin"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(bakPath, []byte("good-old-bin"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "crash", http.StatusInternalServerError)
+	}))
+	defer srv.Close()
+
+	var seen []string
+	u := &Updater{
+		CurrentVersion:  "v1.0.0",
+		HealthzURL:      srv.URL + "/healthz",
+		HealthTimeout:   120 * time.Millisecond,
+		HealthPollEvery: 20 * time.Millisecond,
+		RestartFunc: func(_ context.Context) error {
+			b, err := os.ReadFile(binPath)
+			if err != nil {
+				return err
+			}
+			seen = append(seen, string(b))
+			return nil
+		},
+	}
+
+	err := u.VerifyAndRollback(context.Background(), binPath, bakPath)
+	if err == nil || !strings.Contains(err.Error(), "rolled back") {
+		t.Fatalf("expected rollback error, got %v", err)
+	}
+	if len(seen) != 2 || seen[0] != "broken-bin" || seen[1] != "good-old-bin" {
+		t.Fatalf("unexpected restart sequence: %+v", seen)
+	}
+	gotBin, _ := os.ReadFile(binPath)
+	if string(gotBin) != "good-old-bin" {
+		t.Fatalf("expected restored binary, got %q", gotBin)
+	}
+}

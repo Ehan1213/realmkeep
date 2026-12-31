@@ -12,43 +12,56 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/Ehan1213/realmkeep/internal/config"
 	"github.com/Ehan1213/realmkeep/internal/core"
 )
 
 type setupPageData struct {
 	basePageData
-	Step             int
-	Profile          *core.HostProfile
-	Recommendation   *core.ProfileRecommendation
-	HostName         string
-	DataPath         string
-	BackupPath       string
-	DDNSDomain       string
-	TailscaleEnabled bool
-	TailscaleIP      string
-	ProvisionRunID   string
-	ProvisionDone    bool
-	ProvisionOutput  string
+	Step                int
+	Profile             *core.HostProfile
+	Recommendation      *core.ProfileRecommendation
+	HostName            string
+	DataPath            string
+	BackupPath          string
+	DDNSDomain          string
+	TailscaleEnabled    bool
+	TailscaleIP         string
+	TailscaleAuthKeySet bool
+	ProvisionRunID      string
+	ProvisionDone       bool
+	ProvisionOutput     string
 }
 
+const maxProvisionRuns = 16
+
 type provisionStream struct {
-	mu      sync.Mutex
-	lines   []string
-	partial string
-	done    bool
-	errMsg  string
-	notify  chan struct{}
+	mu        sync.Mutex
+	createdAt time.Time
+	lines     []string
+	partial   string
+	done      bool
+	errMsg    string
+	notify    chan struct{}
 }
 
 func newProvisionStream() *provisionStream {
 	return &provisionStream{
-		notify: make(chan struct{}),
+		createdAt: time.Now().UTC(),
+		notify:    make(chan struct{}),
 	}
+}
+
+func (ps *provisionStream) isDone() bool {
+	ps.mu.Lock()
+	defer ps.mu.Unlock()
+	return ps.done
 }
 
 func (ps *provisionStream) Write(p []byte) (int, error) {
@@ -184,6 +197,7 @@ func (s *Server) buildSetupData(ctx context.Context, r *http.Request, step int) 
 		data.DDNSDomain = s.getSettingValue(ctx, "network.ddns_domain")
 		data.TailscaleEnabled = strings.EqualFold(s.getSettingValue(ctx, "network.tailscale_enabled"), "true")
 		data.TailscaleIP = s.getSettingValue(ctx, "network.tailscale_ip")
+		data.TailscaleAuthKeySet = strings.TrimSpace(s.getSettingValue(ctx, "network.tailscale_auth_key")) != ""
 	}
 
 	if runID := r.URL.Query().Get("run"); runID != "" {
@@ -227,7 +241,7 @@ func (s *Server) handleSetupPost(w http.ResponseWriter, r *http.Request) {
 			s.render(w, http.StatusBadRequest, "setup.html", data)
 			return
 		}
-		if confirm != "" && password != confirm {
+		if password != confirm {
 			data := s.buildSetupData(ctx, r, 1)
 			data.FlashError = "Passwords do not match"
 			s.render(w, http.StatusBadRequest, "setup.html", data)
@@ -282,12 +296,22 @@ func (s *Server) handleSetupPost(w http.ResponseWriter, r *http.Request) {
 			tsEnabled = "true"
 		}
 		tsIP := strings.TrimSpace(r.FormValue("tailscale_ip"))
+		tsAuthKey := strings.TrimSpace(r.FormValue("tailscale_auth_key"))
 
-		for _, item := range []core.Setting{
+		settings := []core.Setting{
 			{Key: "network.ddns_domain", Value: ddns},
 			{Key: "network.tailscale_enabled", Value: tsEnabled},
 			{Key: "network.tailscale_ip", Value: tsIP},
-		} {
+		}
+		if tsAuthKey != "" && tsAuthKey != config.RedactedPlaceholder {
+			settings = append(settings, core.Setting{
+				Key:       "network.tailscale_auth_key",
+				Value:     tsAuthKey,
+				Encrypted: true,
+			})
+		}
+
+		for _, item := range settings {
 			if err := s.svc.SetSetting(ctx, webActor(), item); err != nil {
 				data := s.buildSetupData(ctx, r, 3)
 				data.FlashError = err.Error()
@@ -320,6 +344,7 @@ func (s *Server) startProvisionRun(ctx context.Context) (string, *provisionStrea
 	ps := newProvisionStream()
 	s.mu.Lock()
 	s.provisionRuns[runID] = ps
+	s.pruneProvisionRunsLocked()
 	s.mu.Unlock()
 
 	doneCh := make(chan struct{})
@@ -394,6 +419,9 @@ func (s *Server) buildProvisionExtraVars(ctx context.Context, hostID string, hos
 	extraVars["realmkeep_allowed_ports"] = allowedPorts
 
 	extraVars["realmkeep_enable_tailscale"] = strings.EqualFold(strings.TrimSpace(s.getSettingValue(ctx, "network.tailscale_enabled")), "true")
+	if tsAuthKey := strings.TrimSpace(s.getSettingValue(ctx, "network.tailscale_auth_key")); tsAuthKey != "" && tsAuthKey != config.RedactedPlaceholder {
+		extraVars["realmkeep_tailscale_auth_key"] = tsAuthKey
+	}
 	extraVars["realmkeep_ddns_domain"] = strings.TrimSpace(s.getSettingValue(ctx, "network.ddns_domain"))
 
 	return extraVars
@@ -500,6 +528,31 @@ func (s *Server) targetHostID(ctx context.Context) string {
 		return h.ID
 	}
 	return defaultHostID
+}
+
+func (s *Server) pruneProvisionRunsLocked() {
+	if len(s.provisionRuns) <= maxProvisionRuns {
+		return
+	}
+	type entry struct {
+		id        string
+		createdAt time.Time
+	}
+	completed := make([]entry, 0, len(s.provisionRuns))
+	for id, ps := range s.provisionRuns {
+		if ps.isDone() {
+			completed = append(completed, entry{id: id, createdAt: ps.createdAt})
+		}
+	}
+	sort.Slice(completed, func(i, j int) bool {
+		return completed[i].createdAt.Before(completed[j].createdAt)
+	})
+	for _, e := range completed {
+		if len(s.provisionRuns) <= maxProvisionRuns {
+			break
+		}
+		delete(s.provisionRuns, e.id)
+	}
 }
 
 func (s *Server) getProvisionStream(runID string) *provisionStream {

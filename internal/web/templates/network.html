@@ -1,12 +1,88 @@
 {{define "title"}}Network &amp; Diagnostics — realmkeep{{end}}
 {{define "content"}}
+<div class="grid">
+  <div class="card">
+    <div class="card-header">
+      <div>
+        <h3>Playit.gg Tunnel (No Port-Forwarding)</h3>
+        <p class="muted" style="margin:0.25rem 0 0;">Give friends a public game address without logging into your router or worrying about ISP CGNAT.</p>
+      </div>
+      <div>
+        {{if .PlayitStatus.Running}}
+          {{if .PlayitStatus.SecretConfigured}}
+          <span class="badge ok">Running (Claimed)</span>
+          {{else}}
+          <span class="badge warn">Running (Unclaimed)</span>
+          {{end}}
+        {{else}}
+          <span class="badge">Stopped</span>
+        {{end}}
+      </div>
+    </div>
+
+    <div class="alert warn" style="margin-top:0.75rem;">
+      <strong>Third-Party Service Notice:</strong> Playit.gg is an independent third-party service outside Realmkeep's control or oversight. Traffic routed through Playit.gg is subject to Playit.gg's terms and privacy policy.
+    </div>
+
+    {{if .PlayitStatus.LastError}}
+    <div class="alert bad" style="margin-top:0.75rem;">{{.PlayitStatus.LastError}}</div>
+    {{end}}
+
+    {{if and .PlayitStatus.Running .PlayitStatus.ClaimURL (not .PlayitStatus.SecretConfigured)}}
+    <div class="alert ok" style="margin-top:0.75rem;">
+      <strong>Action Required:</strong> Link this server to your Playit.gg account to get your public address:<br>
+      <a class="btn primary sm" style="margin-top:0.5rem;" href="{{.PlayitStatus.ClaimURL}}" target="_blank" rel="noopener noreferrer">Claim Your Playit.gg Tunnel</a>
+      <div class="help mono" style="margin-top:0.35rem; overflow-wrap:anywhere;">{{.PlayitStatus.ClaimURL}}</div>
+    </div>
+    {{end}}
+
+    <div class="btn-row" style="margin-top:0.75rem;">
+      {{if .PlayitStatus.Running}}
+      <form class="inline" method="post" action="/network/playit">
+        <input type="hidden" name="action" value="disable">
+        <button class="btn" type="submit">Disable Tunnel</button>
+      </form>
+      {{else}}
+      <form class="inline" method="post" action="/network/playit">
+        <input type="hidden" name="action" value="enable">
+        <button class="btn primary" type="submit" {{if not .PlayitAvailable}}disabled{{end}}>Enable Playit.gg Tunnel</button>
+      </form>
+      {{end}}
+    </div>
+  </div>
+
+  <div class="card">
+    <h3>Tailscale &amp; DDNS Remote Access</h3>
+    <p class="muted" style="margin-top:0;">Use Tailscale for private friend access without port-forwarding, or set a DDNS domain for Join Cards.</p>
+    <form method="post" action="/network/tailscale">
+      <div class="field">
+        <label for="ddns_domain">Custom Domain / DDNS (Optional)</label>
+        <input id="ddns_domain" name="ddns_domain" type="text" value="{{.DDNSDomain}}" placeholder="play.example.com">
+      </div>
+      <div class="field">
+        <label><input type="checkbox" name="tailscale_enabled" value="true" {{if .TailscaleEnabled}}checked{{end}}> Enable Tailscale VPN</label>
+      </div>
+      <div class="field">
+        <label for="tailscale_auth_key">Tailscale Auth Key</label>
+        <input id="tailscale_auth_key" name="tailscale_auth_key" type="password" value="" placeholder="{{if .TailscaleAuthKeySet}}Saved (paste new key to replace){{else}}tskey-auth-...{{end}}" autocomplete="off">
+        <span class="help">Stored encrypted/redacted on export. Click <strong>Run Host Hardening</strong> below to install and join Tailscale.</span>
+      </div>
+      <div class="field">
+        <label for="tailscale_ip">Tailscale IP (Optional)</label>
+        <input id="tailscale_ip" name="tailscale_ip" type="text" value="{{.TailscaleIP}}" placeholder="100.x.y.z">
+      </div>
+      <button class="btn primary" type="submit">Save Remote Access</button>
+    </form>
+  </div>
+</div>
+
 <div class="card">
   <h2>Port-Forwarding &amp; Binding Table</h2>
   <p class="muted">Ports marked <strong>Internal</strong> bind strictly to <code>127.0.0.1</code> and must not be forwarded publicly.</p>
   {{if not .Ports}}
   <p class="muted">No ports allocated yet.</p>
   {{else}}
-  <table>
+  <table class="stack">
     <thead>
       <tr>
         <th>Instance</th>
@@ -21,19 +97,24 @@
     <tbody>
       {{range .Ports}}
       <tr>
-        <td><a href="/instances/{{.Port.InstanceID}}">{{.InstanceSlug}}</a></td>
-        <td>{{.Port.Purpose}}</td>
-        <td class="mono">{{.Port.Protocol}}</td>
-        <td class="mono">{{.Port.HostPort}}</td>
-        <td class="mono">{{.Port.ContainerPort}}</td>
-        <td>
+        <td class="stack-title"><a href="/instances/{{.Port.InstanceID}}">{{.InstanceSlug}}</a></td>
+        <td data-label="Purpose">{{.Port.Purpose}}</td>
+        <td data-label="Protocol" class="mono">{{.Port.Protocol}}</td>
+        <td data-label="Host Port" class="mono">
+          {{.Port.HostPort}}
+          {{if ne .Port.BindAddr "127.0.0.1"}}
+          <button type="button" class="btn sm copy-btn" data-copy="{{.Port.HostPort}}" aria-label="Copy port {{.Port.HostPort}}">Copy</button>
+          {{end}}
+        </td>
+        <td data-label="Container Port" class="mono">{{.Port.ContainerPort}}</td>
+        <td data-label="Bind Scope">
           {{if eq .Port.BindAddr "127.0.0.1"}}
           <span class="badge warn">Internal (127.0.0.1)</span>
           {{else}}
           <span class="badge ok">Public ({{.Port.BindAddr}})</span>
           {{end}}
         </td>
-        <td>
+        <td data-label="Probe">
           {{if ne .Port.BindAddr "127.0.0.1"}}
           <form class="inline" method="post" action="/network/probe">
             <input type="hidden" name="port" value="{{.Port.HostPort}}">
@@ -52,8 +133,8 @@
 </div>
 
 <div class="card">
-  <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:0.5rem;">
-    <h3 style="margin:0;">realmkeep doctor</h3>
+  <div class="card-header">
+    <h3>realmkeep doctor</h3>
     <form class="inline" method="post" action="/network/doctor">
       <button class="btn primary" type="submit">Run Doctor Checks</button>
     </form>
@@ -62,7 +143,7 @@
   <div class="alert {{if .ProbeReachable}}ok{{else}}warn{{end}}" style="margin-top:0.75rem;">{{.ProbeResult}}</div>
   {{end}}
   {{if .DoctorReport}}
-  <table style="margin-top:0.75rem;">
+  <table class="checks" style="margin-top:0.75rem;">
     <thead><tr><th>Check</th><th>Status</th><th>Summary</th></tr></thead>
     <tbody>
       {{range .DoctorReport.Checks}}
@@ -78,9 +159,9 @@
 </div>
 
 <div class="card">
-  <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:0.5rem;">
+  <div class="card-header">
     <div>
-      <h3 style="margin:0;">Host Hardening &amp; Provisioning</h3>
+      <h3>Host Hardening &amp; Provisioning</h3>
       <p class="muted" style="margin:0.25rem 0 0;">Apply or re-run UFW, <code>DOCKER-USER</code> isolation, Docker log rotation, and storage permissions via disposable loopback Ansible.</p>
     </div>
     <form class="inline" method="post" action="/network/provision">

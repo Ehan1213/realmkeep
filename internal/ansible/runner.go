@@ -218,6 +218,7 @@ func (r *DisposableRunner) Run(ctx context.Context, req core.ProvisionRequest, o
 	args := []string{
 		"run",
 		"--rm",
+		"--user", "0:0",
 		"--network", "host",
 		"-e", "ANSIBLE_NOCOLOR=1",
 		"-v", tmpDir + ":/work:ro",

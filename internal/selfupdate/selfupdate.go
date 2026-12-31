@@ -44,17 +44,18 @@ type ReleaseInfo struct {
 
 // Updater checks for and applies checksum-verified binary updates with automatic rollback.
 type Updater struct {
-	CurrentVersion  string
-	Repo            string
-	BaseURL         string
-	BinaryPath      string
-	HealthzURL      string
-	HealthTimeout   time.Duration
-	HealthPollEvery time.Duration
-	HTTPClient      *http.Client
-	RestartFunc     func(ctx context.Context) error
-	OS              string
-	Arch            string
+	CurrentVersion     string
+	Repo               string
+	BaseURL            string
+	BinaryPath         string
+	HealthzURL         string
+	HealthTimeout      time.Duration
+	HealthPollEvery    time.Duration
+	HTTPClient         *http.Client
+	RestartFunc        func(ctx context.Context) error
+	DetachedHelperFunc func(ctx context.Context, binaryPath, backupPath string) error
+	OS                 string
+	Arch               string
 }
 
 type githubRelease struct {
@@ -165,7 +166,8 @@ func (u *Updater) CheckLatest(ctx context.Context) (*ReleaseInfo, error) {
 }
 
 // Apply downloads the latest verified binary, swaps it atomically with a .bak copy,
-// invokes RestartFunc, and rolls back automatically if /healthz verification fails.
+// and either delegates restart/verification/rollback to DetachedHelperFunc (when set,
+// e.g. from the running daemon) or performs it synchronously in-process.
 func (u *Updater) Apply(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -239,9 +241,30 @@ func (u *Updater) Apply(ctx context.Context) error {
 	}
 	cleanupTmp = false
 
+	if u.DetachedHelperFunc != nil {
+		return u.DetachedHelperFunc(ctx, u.BinaryPath, bakPath)
+	}
+
+	return u.verifyAndRollback(ctx, u.BinaryPath, bakPath, false)
+}
+
+// VerifyAndRollback restarts the service, awaits HealthzURL, and either removes
+// backupPath on success or restores backupPath over binaryPath and restarts again on failure.
+// Intended to be invoked from a detached helper process after the daemon swaps the binary.
+func (u *Updater) VerifyAndRollback(ctx context.Context, binaryPath, backupPath string) error {
+	if strings.TrimSpace(binaryPath) == "" {
+		return fmt.Errorf("%w: binaryPath is required", core.ErrInvalidInput)
+	}
+	if strings.TrimSpace(backupPath) == "" {
+		return fmt.Errorf("%w: backupPath is required", core.ErrInvalidInput)
+	}
+	return u.verifyAndRollback(ctx, binaryPath, backupPath, true)
+}
+
+func (u *Updater) verifyAndRollback(ctx context.Context, binaryPath, backupPath string, removeBackupOnSuccess bool) error {
 	if u.RestartFunc != nil {
 		if err := u.RestartFunc(ctx); err != nil {
-			rbErr := u.rollback(bakPath)
+			rbErr := u.rollbackPath(binaryPath, backupPath)
 			if rbErr != nil {
 				return fmt.Errorf("restart failed (%w); rollback also failed (%v)", err, rbErr)
 			}
@@ -251,7 +274,7 @@ func (u *Updater) Apply(ctx context.Context) error {
 
 	if strings.TrimSpace(u.HealthzURL) != "" {
 		if err := u.awaitHealthz(ctx); err != nil {
-			rbErr := u.rollback(bakPath)
+			rbErr := u.rollbackPath(binaryPath, backupPath)
 			if rbErr != nil {
 				return fmt.Errorf("healthz verification failed (%w); rollback also failed (%v)", err, rbErr)
 			}
@@ -259,12 +282,17 @@ func (u *Updater) Apply(ctx context.Context) error {
 		}
 	}
 
+	if removeBackupOnSuccess {
+		if err := os.Remove(backupPath); err != nil && !os.IsNotExist(err) {
+			return fmt.Errorf("remove backup %q: %w", backupPath, err)
+		}
+	}
 	return nil
 }
 
-func (u *Updater) rollback(bakPath string) error {
-	if err := os.Rename(bakPath, u.BinaryPath); err != nil {
-		return fmt.Errorf("restore backup %q -> %q: %w", bakPath, u.BinaryPath, err)
+func (u *Updater) rollbackPath(binaryPath, bakPath string) error {
+	if err := os.Rename(bakPath, binaryPath); err != nil {
+		return fmt.Errorf("restore backup %q -> %q: %w", bakPath, binaryPath, err)
 	}
 	if u.RestartFunc != nil {
 		rbCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)

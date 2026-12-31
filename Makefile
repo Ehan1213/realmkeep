@@ -1,15 +1,17 @@
 SHELL := /bin/bash
 GO ?= go
 BIN_DIR := bin
+VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
 DEV_DATA_DIR ?= $(CURDIR)/.dev-data
 LISTEN_ADDR ?= 127.0.0.1:8080
 
-.PHONY: help build build-dummy dev dev-dummy dummy-image test-unit test-e2e test-iso test-real-games test-discord-live tidy fmt vet clean
+.PHONY: help build build-dummy dev dev-dummy dummy-image test-unit test-e2e test-e2e-container test-iso test-real-games test-discord-live tidy fmt vet clean
 
 help:
 	@echo "realmkeep targets:"
 	@echo "  make test-unit         Run fast unit tests with race detector"
 	@echo "  make test-e2e          Build dummy-game and run Tier 2 E2E test suite"
+	@echo "  make test-e2e-container Run Ubuntu 24.04 systemd container E2E + optional Ansible idempotency check"
 	@echo "  make test-iso          Run Tier 3 Ubuntu Autoinstall QEMU/KVM ISO E2E harness"
 	@echo "  make test-real-games   Run Tier 5 real-game container smoke tests (REALMKEEP_SMOKE_GAMES)"
 	@echo "  make test-discord-live Run live Discord dev-guild integration test (loads .env.local)"
@@ -23,7 +25,8 @@ help:
 
 build:
 	@mkdir -p $(BIN_DIR)
-	CGO_ENABLED=0 $(GO) build -trimpath -o $(BIN_DIR)/realmkeep ./cmd/realmkeep
+	CGO_ENABLED=0 $(GO) build -trimpath -ldflags="-s -w -X main.version=$(VERSION)" -o $(BIN_DIR)/realmkeep ./cmd/realmkeep
+	CGO_ENABLED=0 $(GO) build -trimpath -ldflags="-s -w -X main.version=$(VERSION)" -o $(BIN_DIR)/realmkeep-usb ./cmd/realmkeep-usb
 	CGO_ENABLED=0 $(GO) build -trimpath -o $(BIN_DIR)/dummy-game ./dev/dummy-game
 
 build-dummy:
@@ -49,7 +52,10 @@ test-unit:
 test-e2e: build-dummy
 	$(GO) test -race -count=1 -tags=e2e ./e2e/...
 
-test-iso:
+test-e2e-container:
+	bash dev/e2e-host/run.sh
+
+test-iso: build
 	bash dev/qemu/test-iso.sh
 
 test-real-games:

@@ -28,6 +28,24 @@
     </div>
     {{end}}
     <form method="post" action="/settings">
+      <details style="margin-bottom:1rem;">
+        <summary style="cursor:pointer; font-weight:600; margin-bottom:0.5rem;">Step-by-step: How to create your Discord Bot &amp; get these IDs</summary>
+        <div class="alert" style="margin-top:0.5rem;">
+          <ol style="margin:0.25rem 0 0.75rem 1.25rem; padding:0;">
+            <li>Open the <a href="https://discord.com/developers/applications" target="_blank" rel="noopener noreferrer">Discord Developer Portal</a> and click <strong>New Application</strong>.</li>
+            <li>Go to <strong>Bot</strong> → click <strong>Reset Token</strong> to copy your <strong>Discord Bot Token</strong>.</li>
+            <li>In Discord Settings → <strong>Advanced</strong> → enable <strong>Developer Mode</strong> so you can right-click your server, channels, and roles → <strong>Copy ID</strong>.</li>
+            <li>Invite the bot to your server with permissions: <code>Send Messages</code>, <code>Manage Messages</code>, <code>Read Message History</code>, and <code>Use Application Commands</code>.</li>
+          </ol>
+          <div class="field" style="margin-bottom:0.25rem;">
+            <label for="discord_app_id_helper">Quick Bot Invite Link Generator (Application ID)</label>
+            <div style="display:flex; gap:0.5rem; flex-wrap:wrap;">
+              <input id="discord_app_id_helper" type="text" placeholder="Paste Application ID (from General Information)" oninput="(function(el){var out=document.getElementById('discord_invite_link');var id=el.value.trim();if(/^\d+$/.test(id)){out.href='https://discord.com/oauth2/authorize?client_id='+id+'&permissions=2147559424&scope=bot%20applications.commands';out.style.display='inline-block';}else{out.style.display='none';}})(this)">
+              <a id="discord_invite_link" class="btn sm primary" style="display:none;" target="_blank" rel="noopener noreferrer">Open Bot Invite URL</a>
+            </div>
+          </div>
+        </div>
+      </details>
       <div class="field">
         <label><input type="checkbox" name="discord_enabled" value="true" {{if .Discord.Enabled}}checked{{end}}> Enable Embedded Discord Bot</label>
       </div>
@@ -55,6 +73,20 @@
         <label for="discord_admin_role_id">@Admin Role ID</label>
         <input id="discord_admin_role_id" name="discord_admin_role_id" type="text" value="{{.Discord.AdminRoleID}}">
       </div>
+      <h3 style="margin-top:1.25rem;">Automated Daily Backups</h3>
+      <div class="field">
+        <label><input type="checkbox" name="backup_schedule_enabled" value="true" {{if .BackupScheduleEnabled}}checked{{end}}> Enable automated daily backups</label>
+        <span class="help">Automatically creates compressed world backups once per day and prunes old snapshots using your retention count.{{if .BackupLastScheduledDate}} Last scheduled backup: <strong class="mono">{{.BackupLastScheduledDate}}</strong>.{{end}}</span>
+      </div>
+      <div class="field">
+        <label for="backup_schedule_hour">Daily Backup Hour (Server Local Time)</label>
+        <select id="backup_schedule_hour" name="backup_schedule_hour">
+          {{$selectedHour := .BackupScheduleHour}}
+          {{range .BackupHours}}
+          <option value="{{.}}" {{if eq . $selectedHour}}selected{{end}}>{{if lt . 10}}0{{end}}{{.}}:00</option>
+          {{end}}
+        </select>
+      </div>
       <div class="field">
         <label for="backup_retention_count">Backup Retention Count (per instance)</label>
         <input id="backup_retention_count" name="backup_retention_count" type="number" value="{{.RetentionCount}}">
@@ -76,6 +108,81 @@
   </div>
 
   <div>
+    <div class="card">
+      <div class="card-header" style="margin-bottom:0.75rem;">
+        <h2>AI Management (MCP Server &amp; Skills)</h2>
+        <div class="badges">
+          {{if .MCPEnabled}}
+            <span class="badge ok">MCP: Active</span>
+          {{else}}
+            <span class="badge">MCP: Disabled</span>
+          {{end}}
+          {{if .MCPSkillsInstalled}}
+            <span class="badge ok">Skills: Installed{{if .MCPSkillsVersion}} ({{.MCPSkillsVersion}}){{end}}</span>
+          {{else}}
+            <span class="badge">Skills: Not Installed</span>
+          {{end}}
+        </div>
+      </div>
+      <p class="muted" style="margin-top:0;">Connect AI assistants (Claude, Cursor, Windsurf, Antigravity, etc.) over Streamable HTTP JSON-RPC 2.0 at <code class="mono">{{.MCPEndpointURL}}</code>.</p>
+
+      {{if .MCPNewToken}}
+      <div class="alert ok">
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:0.5rem;flex-wrap:wrap;">
+          <strong>New MCP Bearer Token (shown once):</strong>
+          <button type="button" class="btn sm copy-btn" data-copy="{{.MCPNewToken}}">Copy Token</button>
+        </div>
+        <div style="margin-top:0.4rem;"><code class="mono">{{.MCPNewToken}}</code></div>
+        <span class="help">Save this token now — it is stored only as a SHA-256 hash and will not be displayed again. It has also been pre-filled into the Connect Any Agent snippets below for this page view.</span>
+      </div>
+      {{end}}
+
+      <form method="post" action="/settings/mcp">
+        <div class="field">
+          <label><input type="checkbox" name="mcp_enabled" value="true" {{if .MCPEnabled}}checked{{end}}> Enable MCP Server</label>
+          <span class="help">Disabled by default. When disabled, <code>/mcp</code> returns HTTP 404.</span>
+        </div>
+        <div class="field">
+          <label for="mcp_mode">Access Mode</label>
+          <select id="mcp_mode" name="mcp_mode">
+            <option value="readonly" {{if eq .MCPMode "readonly"}}selected{{end}}>Advisor (Read-Only)</option>
+            <option value="operator" {{if eq .MCPMode "operator"}}selected{{end}}>Operator (Start/Stop/Config/Backup)</option>
+          </select>
+          <span class="help">Advisor allows diagnostics, logs, and status checks only. Operator adds start/stop/restart, backups, config edits, and updates (destructive deletes and shell exec are always blocked).</span>
+        </div>
+        <button class="btn primary" type="submit">Save MCP Settings</button>
+      </form>
+
+      <div class="stat-row" style="margin-top:0.85rem;">
+        <span>Bearer Token</span>
+        <span>
+          {{if .MCPTokenConfigured}}
+            <span class="badge ok">Configured</span>
+          {{else}}
+            <span class="badge warn">Not Generated</span>
+          {{end}}
+        </span>
+      </div>
+      <div class="stat-row">
+        <span>Skills Pack Path</span>
+        <span class="mono">{{.MCPSkillsPath}}{{if .MCPSkillsInstalled}} ({{.MCPSkillsFileCount}} files){{end}}</span>
+      </div>
+
+      <div class="btn-row">
+        <form class="inline" method="post" action="/settings/mcp/token">
+          <button class="btn" type="submit">{{if .MCPTokenConfigured}}Rotate Bearer Token{{else}}Generate Bearer Token{{end}}</button>
+        </form>
+        <form class="inline" method="post" action="/settings/mcp/skills">
+          <button class="btn" type="submit">{{if .MCPSkillsInstalled}}Update Skills Pack{{else}}Install Skills Pack{{end}}</button>
+        </form>
+        <button type="button" class="btn primary" data-open-dialog="mcp-connect-dialog">Connect Any Agent</button>
+      </div>
+
+      <div class="alert warn" style="margin-top:0.85rem;margin-bottom:0;">
+        <strong>Security Note:</strong> MCP is accessible on your LAN / Tailscale only. Do not forward port 8080 or expose <code>/mcp</code> over Playit.gg.
+      </div>
+    </div>
+
     <div class="card">
       <h2>Export Configuration (realmkeep.yaml)</h2>
       <p class="muted">Export your declarative host, settings, and server definitions. Leave passphrase empty for a redacted YAML or provide a passphrase for <code>age</code> encryption.</p>
@@ -115,4 +222,88 @@
     </div>
   </div>
 </div>
+
+<dialog id="mcp-connect-dialog" class="modal" style="max-width:680px;">
+  <div class="card-header" style="margin-bottom:0.75rem;">
+    <h3>Connect Any Agent</h3>
+    <button type="button" class="btn sm" data-close-dialog="mcp-connect-dialog" aria-label="Close">Close</button>
+  </div>
+  <p class="muted" style="margin-top:0;">Use your Realmkeep MCP endpoint <code class="mono">{{.MCPEndpointURL}}</code> with a Bearer token generated above.</p>
+
+  <div class="btn-row" style="margin-bottom:0.85rem;" role="tablist">
+    <button type="button" class="btn sm primary" data-mcp-tab="claude-desktop" onclick="selectMCPTab(this)">Claude Desktop</button>
+    <button type="button" class="btn sm" data-mcp-tab="claude-code" onclick="selectMCPTab(this)">Claude Code</button>
+    <button type="button" class="btn sm" data-mcp-tab="cursor" onclick="selectMCPTab(this)">Cursor</button>
+    <button type="button" class="btn sm" data-mcp-tab="windsurf" onclick="selectMCPTab(this)">Windsurf / Cline / Continue</button>
+    <button type="button" class="btn sm" data-mcp-tab="antigravity" onclick="selectMCPTab(this)">Antigravity / Other MCP Clients</button>
+  </div>
+
+  <div data-mcp-panel="claude-desktop">
+    <div class="card-header" style="margin-bottom:0.4rem;">
+      <strong>Claude Desktop (<code>claude_desktop_config.json</code>)</strong>
+      <button type="button" class="btn sm copy-btn" data-copy-target="mcp-snippet-claude-desktop">Copy</button>
+    </div>
+    <pre id="mcp-snippet-claude-desktop" class="logbox">{{.MCPClaudeDesktopJSON}}</pre>
+  </div>
+
+  <div data-mcp-panel="claude-code" hidden>
+    <div class="card-header" style="margin-bottom:0.4rem;">
+      <strong>Claude Code (CLI)</strong>
+      <button type="button" class="btn sm copy-btn" data-copy-target="mcp-snippet-claude-code">Copy</button>
+    </div>
+    <pre id="mcp-snippet-claude-code" class="logbox">{{.MCPClaudeCodeCmd}}</pre>
+  </div>
+
+  <div data-mcp-panel="cursor" hidden>
+    <div class="card-header" style="margin-bottom:0.4rem;">
+      <strong>Cursor (<code>.cursor/mcp.json</code>)</strong>
+      <button type="button" class="btn sm copy-btn" data-copy-target="mcp-snippet-cursor">Copy</button>
+    </div>
+    <pre id="mcp-snippet-cursor" class="logbox">{{.MCPCursorJSON}}</pre>
+  </div>
+
+  <div data-mcp-panel="windsurf" hidden>
+    <div class="card-header" style="margin-bottom:0.4rem;">
+      <strong>Windsurf / Cline / Continue (Generic HTTP MCP JSON)</strong>
+      <button type="button" class="btn sm copy-btn" data-copy-target="mcp-snippet-windsurf">Copy</button>
+    </div>
+    <pre id="mcp-snippet-windsurf" class="logbox">{{.MCPGenericJSON}}</pre>
+  </div>
+
+  <div data-mcp-panel="antigravity" hidden>
+    <div class="card-header" style="margin-bottom:0.4rem;">
+      <strong>Antigravity / Other MCP Clients</strong>
+      <button type="button" class="btn sm copy-btn" data-copy-target="mcp-snippet-antigravity">Copy</button>
+    </div>
+    <pre id="mcp-snippet-antigravity" class="logbox">Endpoint URL: {{.MCPEndpointURL}}
+Header: Authorization: Bearer {{.MCPTokenForSnippet}}
+Protocol: Streamable HTTP JSON-RPC 2.0 (POST /mcp)
+Skills Path: {{.MCPSkillsPath}}</pre>
+    <span class="help">Point your agent's skills loader at <code class="mono">{{.MCPSkillsPath}}</code> after installing the Skills Pack.</span>
+  </div>
+
+  <div class="alert warn" style="margin-top:0.85rem;margin-bottom:0;">
+    MCP is accessible on your LAN / Tailscale only. Do not forward port 8080 or expose <code>/mcp</code> over Playit.gg.
+  </div>
+</dialog>
+
+<script>
+function selectMCPTab(btn) {
+  var dlg = document.getElementById("mcp-connect-dialog");
+  if (!dlg || !btn) return;
+  var name = btn.getAttribute("data-mcp-tab");
+  var tabs = dlg.querySelectorAll("[data-mcp-tab]");
+  for (var i = 0; i < tabs.length; i++) {
+    if (tabs[i].getAttribute("data-mcp-tab") === name) {
+      tabs[i].classList.add("primary");
+    } else {
+      tabs[i].classList.remove("primary");
+    }
+  }
+  var panels = dlg.querySelectorAll("[data-mcp-panel]");
+  for (var j = 0; j < panels.length; j++) {
+    panels[j].hidden = panels[j].getAttribute("data-mcp-panel") !== name;
+  }
+}
+</script>
 {{end}}

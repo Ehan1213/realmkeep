@@ -2,17 +2,26 @@ package iso
 
 import (
 	"bytes"
+	"context"
 	"encoding/base64"
 	"encoding/binary"
+	"encoding/json"
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 
 	"github.com/Ehan1213/realmkeep/internal/core"
+	"github.com/Ehan1213/realmkeep/internal/usb"
 	"gopkg.in/yaml.v3"
 )
+
+// DefaultReleaseBinaryURL is the default download URL for the realmkeep Linux amd64 binary.
+const DefaultReleaseBinaryURL = "https://github.com/Ehan1213/realmkeep/releases/latest/download/realmkeep-linux-amd64"
 
 const (
 	sectorSize        = 2048
@@ -34,17 +43,27 @@ type BuildConfig struct {
 	RealmkeepBinaryURL string
 	ExportedYAML       []byte
 	NetworkYAML        []byte
+	WiFiSSID           string
+	WiFiPassword       string
 	UbuntuMirror       string
 	StaticBinaryPath   string
+	BundleInCDROM      bool
+	InstallConfig      *usb.InstallConfig
 }
 
 func (c BuildConfig) normalized() BuildConfig {
 	out := c
+	if strings.TrimSpace(out.Hostname) == "" && out.InstallConfig != nil && strings.TrimSpace(out.InstallConfig.Hostname) != "" {
+		out.Hostname = strings.TrimSpace(out.InstallConfig.Hostname)
+	}
 	if strings.TrimSpace(out.Hostname) == "" {
 		out.Hostname = "realmkeep"
 	}
 	if strings.TrimSpace(out.Username) == "" {
 		out.Username = "realmkeep"
+	}
+	if strings.TrimSpace(out.StaticBinaryPath) == "" && strings.TrimSpace(out.RealmkeepBinaryURL) == "" {
+		out.RealmkeepBinaryURL = DefaultReleaseBinaryURL
 	}
 	return out
 }
@@ -63,28 +82,396 @@ func RenderMetaData(cfg BuildConfig) ([]byte, error) {
 	return b, nil
 }
 
+// RenderWiFiNetworkConfig renders a cloud-init / netplan v2 network-config YAML
+// enabling DHCP on both Ethernet (e*) and Wi-Fi (wl*) interfaces.
+func RenderWiFiNetworkConfig(ssid, password string) ([]byte, error) {
+	ssid = strings.TrimSpace(ssid)
+	if ssid == "" {
+		return nil, fmt.Errorf("%w: wifi ssid is required", core.ErrInvalidInput)
+	}
+	ap := map[string]any{}
+	if password != "" {
+		ap["password"] = password
+	}
+	doc := map[string]any{
+		"version": 2,
+		"ethernets": map[string]any{
+			"all-eth": map[string]any{
+				"match":    map[string]any{"name": "e*"},
+				"dhcp4":    true,
+				"optional": true,
+			},
+		},
+		"wifis": map[string]any{
+			"all-wifi": map[string]any{
+				"match":         map[string]any{"name": "wl*"},
+				"dhcp4":         true,
+				"optional":      true,
+				"access-points": map[string]any{ssid: ap},
+			},
+		},
+	}
+	b, err := yaml.Marshal(doc)
+	if err != nil {
+		return nil, fmt.Errorf("marshal wifi network-config: %w", err)
+	}
+	return b, nil
+}
+
+const installConfigBootCmd = `python3 -c 'import hashlib, json, os, re, struct, subprocess, yaml
+MAGIC = b"REALMKEEP_CONFIG_V1\n"
+MIB = 1048576
+TRAILER_SHIFT = 4096
+ALLOWED_KEYS = {"hostname", "storage_mode", "mcp_install_mode", "backup_schedule_enabled", "sha256"}
+HOST_RE = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
+
+def candidate_devices():
+    override = os.environ.get("REALMKEEP_SCAN_DEVICE", "").strip()
+    if override:
+        return [override]
+    devs = []
+    try:
+        src = subprocess.check_output(["findmnt", "-no", "SOURCE", "/cdrom"], text=True).strip()
+        if src.startswith("/dev/"):
+            pk = subprocess.check_output(["lsblk", "-ndo", "PKNAME", src], text=True).strip()
+            devs.append("/dev/" + pk if pk else src)
+    except Exception:
+        pass
+    try:
+        out = subprocess.check_output(["lsblk", "-ndo", "PATH,TYPE,TRAN"], text=True)
+        for line in out.splitlines():
+            parts = line.split()
+            if len(parts) >= 3 and parts[1] == "disk" and parts[2].lower() == "usb":
+                if parts[0] not in devs:
+                    devs.append(parts[0])
+    except Exception:
+        pass
+    return devs
+
+def scan_device(dev):
+    try:
+        with open(dev, "rb") as f:
+            f.seek(0, os.SEEK_END)
+            size = f.tell()
+            offsets = []
+            if size >= 34816:
+                f.seek(32768)
+                pvd = f.read(2048)
+                if len(pvd) == 2048 and pvd[0] == 1 and pvd[1:6] == b"CD001":
+                    sectors = struct.unpack("<I", pvd[80:84])[0]
+                    iso_end = sectors * 2048
+                    aligned = ((iso_end + MIB - 1) // MIB) * MIB
+                    for delta in range(-1, 17):
+                        off = aligned + delta * MIB + TRAILER_SHIFT
+                        if 0 <= off < size:
+                            offsets.append(off)
+            if size >= MIB:
+                tail = (size // MIB) * MIB
+                for k in range(0, 17):
+                    off = tail - k * MIB + TRAILER_SHIFT
+                    if 0 <= off < size and off not in offsets:
+                        offsets.append(off)
+            for off in offsets:
+                f.seek(off)
+                blk = f.read(4096)
+                if not blk.startswith(MAGIC):
+                    continue
+                rest = blk[len(MAGIC):]
+                line = rest.split(b"\n", 1)[0].split(b"\x00", 1)[0]
+                try:
+                    obj = json.loads(line.decode("utf-8"))
+                except Exception:
+                    continue
+                if not isinstance(obj, dict) or not set(obj.keys()).issubset(ALLOWED_KEYS):
+                    continue
+                hostname = obj.get("hostname", "")
+                storage_mode = obj.get("storage_mode", "")
+                mcp_install_mode = obj.get("mcp_install_mode", "")
+                backup_enabled = obj.get("backup_schedule_enabled", None)
+                want = obj.get("sha256", "")
+                if not isinstance(hostname, str) or not isinstance(storage_mode, str) or not isinstance(mcp_install_mode, str) or not isinstance(want, str):
+                    continue
+                if backup_enabled is not None and not isinstance(backup_enabled, bool):
+                    continue
+                if hostname and not HOST_RE.fullmatch(hostname):
+                    continue
+                if storage_mode not in ("", "auto", "hdd_only"):
+                    continue
+                if mcp_install_mode not in ("", "none", "readonly", "operator"):
+                    continue
+                canon = {}
+                if hostname:
+                    canon["hostname"] = hostname
+                if storage_mode:
+                    canon["storage_mode"] = storage_mode
+                if mcp_install_mode:
+                    canon["mcp_install_mode"] = mcp_install_mode
+                if backup_enabled is not None:
+                    canon["backup_schedule_enabled"] = backup_enabled
+                canonical_bytes = json.dumps(canon, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+                got = hashlib.sha256(canonical_bytes).hexdigest()
+                if got == want.strip().lower():
+                    return canon
+    except Exception:
+        pass
+    return None
+
+found = None
+for dev in candidate_devices():
+    found = scan_device(dev)
+    if found is not None:
+        break
+
+if found is not None:
+    out_path = os.environ.get("REALMKEEP_INSTALL_CONFIG_OUT", "/run/realmkeep-install-config.json")
+    fd = os.open(out_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        json.dump(found, f, sort_keys=True, separators=(",", ":"))
+        f.write("\n")
+    os.chmod(out_path, 0o600)
+
+    paths_env = os.environ.get("REALMKEEP_AUTOINSTALL_PATHS", "")
+    cfg_paths = [p for p in paths_env.split(":") if p] if paths_env else ["/autoinstall.yaml", "/var/lib/cloud/instance/user-data.txt"]
+    for cfg_path in cfg_paths:
+        if not os.path.isfile(cfg_path):
+            continue
+        raw = open(cfg_path, "r", encoding="utf-8").read()
+        has_cc = raw.startswith("#cloud-config")
+        data = yaml.safe_load(raw)
+        if not isinstance(data, dict):
+            continue
+        ai = data.get("autoinstall") if isinstance(data.get("autoinstall"), dict) else data
+        changed = False
+        if found.get("storage_mode") == "hdd_only":
+            layout = ai.get("storage", {}).get("layout") if isinstance(ai.get("storage"), dict) else None
+            if isinstance(layout, dict) and isinstance(layout.get("match"), dict) and "ssd" in layout["match"]:
+                layout["match"].pop("ssd", None)
+                if not layout["match"]:
+                    layout.pop("match", None)
+                changed = True
+        if found.get("hostname"):
+            ident = ai.get("identity")
+            if not isinstance(ident, dict):
+                ident = {}
+                ai["identity"] = ident
+            if ident.get("hostname") != found["hostname"]:
+                ident["hostname"] = found["hostname"]
+                changed = True
+        if changed:
+            dumped = yaml.safe_dump(data, sort_keys=False)
+            if has_cc and not dumped.startswith("#cloud-config"):
+                dumped = "#cloud-config\n" + dumped
+            open(cfg_path, "w", encoding="utf-8").write(dumped)
+
+    if found.get("hostname"):
+        etc_hostname = os.environ.get("REALMKEEP_ETC_HOSTNAME", "/etc/hostname")
+        try:
+            open(etc_hostname, "w", encoding="utf-8").write(found["hostname"] + "\n")
+        except Exception:
+            pass
+' || true`
+
+const hddFallbackBootCmd = `python3 -c 'import os, subprocess, yaml
+out = subprocess.check_output(["lsblk", "-ndo", "PATH,TYPE,ROTA,TRAN"], text=True)
+has_ssd = False
+for line in out.splitlines():
+    parts = line.split()
+    if len(parts) < 3:
+        continue
+    path, dtype, rota = parts[0], parts[1], parts[2]
+    tran = parts[3].lower() if len(parts) > 3 else ""
+    if dtype != "disk":
+        continue
+    if path.startswith(("/dev/loop", "/dev/sr", "/dev/fd", "/dev/ram", "/dev/zram")):
+        continue
+    if tran in ("usb", "sata-cd"):
+        continue
+    if rota == "0":
+        has_ssd = True
+        break
+if not has_ssd:
+    for cfg_path in ("/autoinstall.yaml", "/var/lib/cloud/instance/user-data.txt"):
+        if not os.path.isfile(cfg_path):
+            continue
+        raw = open(cfg_path, "r", encoding="utf-8").read()
+        has_cc = raw.startswith("#cloud-config")
+        data = yaml.safe_load(raw)
+        if not isinstance(data, dict):
+            continue
+        ai = data.get("autoinstall") if isinstance(data.get("autoinstall"), dict) else data
+        layout = ai.get("storage", {}).get("layout") if isinstance(ai.get("storage"), dict) else None
+        if isinstance(layout, dict) and isinstance(layout.get("match"), dict) and "ssd" in layout["match"]:
+            layout["match"].pop("ssd", None)
+            if not layout["match"]:
+                layout.pop("match", None)
+            dumped = yaml.safe_dump(data, sort_keys=False)
+            if has_cc and not dumped.startswith("#cloud-config"):
+                dumped = "#cloud-config\n" + dumped
+            open(cfg_path, "w", encoding="utf-8").write(dumped)
+' || true`
+
+const wifiEarlyCmd = `python3 -c 'import hashlib, json, os, struct, subprocess, yaml
+MAGIC = b"REALMKEEP_WIFI_V1\n"
+NETPLAN = "/etc/netplan/90-realmkeep-wifi.yaml"
+MIB = 1048576
+
+def write_netplan(doc):
+    fd = os.open(NETPLAN, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        yaml.safe_dump(doc, f, sort_keys=False)
+    os.chmod(NETPLAN, 0o600)
+    subprocess.run(["netplan", "apply"], check=False)
+
+def candidate_devices():
+    devs = []
+    try:
+        src = subprocess.check_output(["findmnt", "-no", "SOURCE", "/cdrom"], text=True).strip()
+        if src.startswith("/dev/"):
+            pk = subprocess.check_output(["lsblk", "-ndo", "PKNAME", src], text=True).strip()
+            devs.append("/dev/" + pk if pk else src)
+    except Exception:
+        pass
+    try:
+        out = subprocess.check_output(["lsblk", "-ndo", "PATH,TYPE,TRAN"], text=True)
+        for line in out.splitlines():
+            parts = line.split()
+            if len(parts) >= 3 and parts[1] == "disk" and parts[2].lower() == "usb":
+                if parts[0] not in devs:
+                    devs.append(parts[0])
+    except Exception:
+        pass
+    return devs
+
+def scan_device(dev):
+    try:
+        with open(dev, "rb") as f:
+            f.seek(0, os.SEEK_END)
+            size = f.tell()
+            offsets = []
+            if size >= 34816:
+                f.seek(32768)
+                pvd = f.read(2048)
+                if len(pvd) == 2048 and pvd[0] == 1 and pvd[1:6] == b"CD001":
+                    sectors = struct.unpack("<I", pvd[80:84])[0]
+                    iso_end = sectors * 2048
+                    aligned = ((iso_end + MIB - 1) // MIB) * MIB
+                    for delta in range(-1, 17):
+                        off = aligned + delta * MIB
+                        if 0 <= off < size:
+                            offsets.append(off)
+            if size >= MIB:
+                tail = (size // MIB) * MIB
+                for k in range(0, 17):
+                    off = tail - k * MIB
+                    if 0 <= off < size and off not in offsets:
+                        offsets.append(off)
+            for off in offsets:
+                f.seek(off)
+                blk = f.read(4096)
+                if not blk.startswith(MAGIC):
+                    continue
+                rest = blk[len(MAGIC):]
+                line = rest.split(b"\n", 1)[0].split(b"\x00", 1)[0]
+                obj = json.loads(line.decode("utf-8"))
+                ssid = obj.get("ssid", "")
+                pw = obj.get("password", "")
+                want = obj.get("sha256", "")
+                if not isinstance(ssid, str) or not ssid or not isinstance(pw, str) or not isinstance(want, str):
+                    continue
+                got = hashlib.sha256((ssid + "\x00" + pw).encode("utf-8")).hexdigest()
+                if got == want.lower():
+                    return ssid, pw
+    except Exception:
+        pass
+    return None
+
+found = None
+for dev in candidate_devices():
+    found = scan_device(dev)
+    if found:
+        break
+
+if found:
+    ssid, pw = found
+    ap = {"password": pw} if pw else {}
+    write_netplan({
+        "network": {
+            "version": 2,
+            "wifis": {
+                "all-wifi": {
+                    "match": {"name": "wl*"},
+                    "dhcp4": True,
+                    "optional": True,
+                    "access-points": {ssid: ap},
+                }
+            },
+        }
+    })
+elif os.path.isfile("/cdrom/nocloud/network-config"):
+    raw = open("/cdrom/nocloud/network-config", "r", encoding="utf-8").read()
+    data = yaml.safe_load(raw)
+    if isinstance(data, dict):
+        net = data.get("network") if isinstance(data.get("network"), dict) else data
+        if isinstance(net, dict) and "wifis" in net:
+            write_netplan(data if "network" in data else {"network": data})
+' || true`
+
+const wifiLateCmd = `sh -c 'if [ -f /etc/netplan/90-realmkeep-wifi.yaml ]; then install -m 0600 /etc/netplan/90-realmkeep-wifi.yaml /target/etc/netplan/90-realmkeep-wifi.yaml; fi' || true`
+
+const installConfigLateCmd = `sh -c 'if [ -f /run/realmkeep-install-config.json ]; then install -m 0600 /run/realmkeep-install-config.json /target/etc/realmkeep/install-config.json && curtin in-target -- chown realmkeep:realmkeep /etc/realmkeep/install-config.json; fi' || true`
+
 // RenderUserData renders a #cloud-config Ubuntu Autoinstall user-data YAML document.
 func RenderUserData(cfg BuildConfig) ([]byte, error) {
 	c := cfg.normalized()
+	if c.InstallConfig != nil {
+		if err := c.InstallConfig.Validate(); err != nil {
+			return nil, fmt.Errorf("%w: %v", core.ErrInvalidInput, err)
+		}
+	}
+
+	bootCmds := []string{
+		installConfigBootCmd,
+		hddFallbackBootCmd,
+	}
+
+	earlyCmds := []string{
+		wifiEarlyCmd,
+	}
 
 	lateCmds := []string{
-		"curtin in-target -- mkdir -p /etc/realmkeep /var/lib/realmkeep /srv/realmkeep/data /srv/realmkeep/backups",
+		wifiLateCmd,
+		"curtin in-target -- mkdir -p /etc/realmkeep /var/lib/realmkeep /srv/realmkeep/games /srv/realmkeep/backups",
 		"curtin in-target -- bash -lc 'id -u realmkeep >/dev/null 2>&1 || useradd -m -u 1000 -s /bin/bash realmkeep'",
 		"curtin in-target -- chown -R 1000:1000 /etc/realmkeep /var/lib/realmkeep /srv/realmkeep",
+		installConfigLateCmd,
 		"curtin in-target -- ufw default deny incoming",
 		"curtin in-target -- ufw default allow outgoing",
 		"curtin in-target -- ufw allow 22/tcp",
+		"curtin in-target -- ufw allow 8080/tcp",
+		"curtin in-target -- ufw allow 5353/udp",
 		"curtin in-target -- ufw --force enable",
+		"curtin in-target -- systemctl enable avahi-daemon",
+		"curtin in-target -- bash -lc 'lsblk -ndo PATH,TYPE,ROTA | while read -r d t r; do if [ \"$t\" = \"disk\" ] && [ \"$r\" = \"1\" ] && [ -z \"$(lsblk -nlo FSTYPE \"$d\" | tr -d \"[:space:]\")\" ] && [ \"$(lsblk -nlo TYPE \"$d\" | grep -c part)\" -eq 0 ]; then mkfs.ext4 -F -L realmkeep-hdd \"$d\" && mkdir -p /mnt/hdd && echo \"LABEL=realmkeep-hdd /mnt/hdd ext4 defaults,nofail 0 2\" >> /etc/fstab && break; fi; done'",
 		"curtin in-target -- bash -lc 'if ! command -v docker >/dev/null 2>&1; then curl -fsSL https://get.docker.com | sh; fi'",
 		"curtin in-target -- systemctl enable docker",
 		fmt.Sprintf("curtin in-target -- usermod -aG docker %s", shellQuote(c.Username)),
 	}
 
 	if strings.TrimSpace(c.StaticBinaryPath) != "" {
-		lateCmds = append(lateCmds,
-			"cp /cdrom/realmkeep /target/usr/local/bin/realmkeep",
-			"chmod 0755 /target/usr/local/bin/realmkeep",
-		)
+		if c.BundleInCDROM {
+			lateCmds = append(lateCmds,
+				"cp /cdrom/nocloud/realmkeep /target/usr/local/bin/realmkeep",
+				"chmod 0755 /target/usr/local/bin/realmkeep",
+			)
+		} else {
+			lateCmds = append(lateCmds,
+				"mkdir -p /mnt/cidata",
+				"mount -o ro /dev/disk/by-label/CIDATA /mnt/cidata",
+				"cp /mnt/cidata/realmkeep /target/usr/local/bin/realmkeep",
+				"chmod 0755 /target/usr/local/bin/realmkeep",
+				"umount /mnt/cidata",
+			)
+		}
 	} else if strings.TrimSpace(c.RealmkeepBinaryURL) != "" {
 		lateCmds = append(lateCmds,
 			fmt.Sprintf("curtin in-target -- curl -fsSL -o /usr/local/bin/realmkeep %s", shellQuote(c.RealmkeepBinaryURL)),
@@ -100,6 +487,17 @@ func RenderUserData(cfg BuildConfig) ([]byte, error) {
 		)
 	}
 
+	if c.InstallConfig != nil {
+		cfgJSON, err := json.Marshal(c.InstallConfig)
+		if err != nil {
+			return nil, fmt.Errorf("marshal install config: %w", err)
+		}
+		encoded := base64.StdEncoding.EncodeToString(cfgJSON)
+		lateCmds = append(lateCmds,
+			fmt.Sprintf("curtin in-target -- bash -lc 'if [ ! -f /etc/realmkeep/install-config.json ]; then echo %s | base64 -d > /etc/realmkeep/install-config.json && chmod 0600 /etc/realmkeep/install-config.json && chown realmkeep:realmkeep /etc/realmkeep/install-config.json; fi'", encoded),
+		)
+	}
+
 	serviceUnit := `[Unit]
 Description=Realmkeep Game Server Appliance Daemon
 After=network-online.target docker.service
@@ -108,7 +506,7 @@ Requires=docker.service
 
 [Service]
 Type=simple
-ExecStart=/usr/local/bin/realmkeep serve --data-dir /srv/realmkeep/data --db /var/lib/realmkeep/realmkeep.db --listen 0.0.0.0:8080
+ExecStart=/usr/local/bin/realmkeep serve --data-dir /srv/realmkeep --db /var/lib/realmkeep/realmkeep.db --listen 0.0.0.0:8080
 Restart=on-failure
 RestartSec=5
 
@@ -122,6 +520,51 @@ WantedBy=multi-user.target
 		"curtin in-target -- systemctl enable realmkeep.service",
 	)
 
+	bannerScript := `#!/usr/bin/env bash
+set -u
+HOST_SHORT="$(hostname -s 2>/dev/null || echo realmkeep)"
+LAN_IP="$(hostname -I 2>/dev/null | awk '{print $1}')"
+{
+  echo ""
+  echo "================================================================"
+  echo "  Realmkeep is ready!"
+  echo "  Open this address from your phone or computer browser:"
+  echo ""
+  echo "    http://${HOST_SHORT}.local:8080"
+  if [ -n "${LAN_IP}" ]; then
+    echo "    http://${LAN_IP}:8080"
+  fi
+  echo ""
+  echo "  (Plug in Ethernet if no IP address is shown above.)"
+  echo "================================================================"
+  echo ""
+} > /etc/issue
+if [ -w /dev/tty1 ]; then
+  cat /etc/issue > /dev/tty1 2>/dev/null || true
+fi
+`
+	bannerService := `[Unit]
+Description=Realmkeep Console Ready Banner
+After=network-online.target realmkeep.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/realmkeep-banner
+
+[Install]
+WantedBy=multi-user.target
+`
+	bannerScriptEncoded := base64.StdEncoding.EncodeToString([]byte(bannerScript))
+	bannerServiceEncoded := base64.StdEncoding.EncodeToString([]byte(bannerService))
+	lateCmds = append(lateCmds,
+		fmt.Sprintf("curtin in-target -- bash -lc 'echo %s | base64 -d > /usr/local/bin/realmkeep-banner'", bannerScriptEncoded),
+		"curtin in-target -- chmod 0755 /usr/local/bin/realmkeep-banner",
+		fmt.Sprintf("curtin in-target -- bash -lc 'echo %s | base64 -d > /etc/systemd/system/realmkeep-banner.service'", bannerServiceEncoded),
+		"curtin in-target -- chmod 0644 /etc/systemd/system/realmkeep-banner.service",
+		"curtin in-target -- systemctl enable realmkeep-banner.service",
+	)
+
 	sshSection := map[string]any{
 		"install-server": true,
 		"allow-pw":       false,
@@ -130,15 +573,29 @@ WantedBy=multi-user.target
 		sshSection["authorized-keys"] = []string{key}
 	}
 
+	storageLayout := map[string]any{
+		"name": "direct",
+	}
+	if c.InstallConfig == nil || c.InstallConfig.StorageMode != usb.StorageHDDOnly {
+		storageLayout["match"] = map[string]any{
+			"ssd": true,
+		}
+	}
+
 	autoinstall := map[string]any{
-		"version": 1,
+		"version":              1,
+		"interactive-sections": []string{},
 		"identity": map[string]any{
 			"hostname": c.Hostname,
 			"username": c.Username,
 			"password": "!",
 		},
+		"storage": map[string]any{
+			"layout": storageLayout,
+		},
 		"ssh": sshSection,
 		"packages": []string{
+			"avahi-daemon",
 			"ca-certificates",
 			"curl",
 			"gnupg",
@@ -146,8 +603,10 @@ WantedBy=multi-user.target
 			"openssh-server",
 			"smartmontools",
 			"ufw",
+			"wpasupplicant",
 		},
-		"late-commands": lateCmds,
+		"early-commands": earlyCmds,
+		"late-commands":  lateCmds,
 	}
 
 	if mirror := strings.TrimSpace(c.UbuntuMirror); mirror != "" {
@@ -163,6 +622,7 @@ WantedBy=multi-user.target
 	}
 
 	doc := map[string]any{
+		"bootcmd":     bootCmds,
 		"autoinstall": autoinstall,
 	}
 
@@ -189,6 +649,12 @@ func BuildCIDATAFiles(cfg BuildConfig) (map[string][]byte, error) {
 	}
 	if len(cfg.NetworkYAML) > 0 {
 		files["network-config"] = append([]byte(nil), cfg.NetworkYAML...)
+	} else if strings.TrimSpace(cfg.WiFiSSID) != "" {
+		wifiNet, err := RenderWiFiNetworkConfig(cfg.WiFiSSID, cfg.WiFiPassword)
+		if err != nil {
+			return nil, err
+		}
+		files["network-config"] = wifiNet
 	}
 	if strings.TrimSpace(cfg.StaticBinaryPath) != "" {
 		binBytes, err := os.ReadFile(cfg.StaticBinaryPath)
@@ -207,6 +673,123 @@ func BuildCIDATAISO(w io.Writer, cfg BuildConfig) error {
 		return err
 	}
 	return WriteCIDATAISO(w, files)
+}
+
+var (
+	grubTimeoutRe     = regexp.MustCompile(`(?m)^set timeout=.*$`)
+	grubLinuxCasperRe = regexp.MustCompile(`^\s*linux\s+/casper/vmlinuz\b`)
+)
+
+// PatchGrubCfgForAutoinstall sets a short boot timeout and injects the cloud-init
+// NoCloud autoinstall kernel parameter before "---" on the first linux /casper/vmlinuz line.
+// It is idempotent if autoinstall is already present on that line.
+func PatchGrubCfgForAutoinstall(grubCfg string) string {
+	out := grubCfg
+	if grubTimeoutRe.MatchString(out) {
+		out = grubTimeoutRe.ReplaceAllString(out, "set timeout=3")
+	} else {
+		out = "set timeout=3\n" + out
+	}
+
+	const autoinstallArg = `autoinstall "ds=nocloud;s=/cdrom/nocloud/"`
+	lines := strings.Split(out, "\n")
+	for i, line := range lines {
+		if !grubLinuxCasperRe.MatchString(line) {
+			continue
+		}
+		if !strings.Contains(line, "autoinstall") {
+			if idx := strings.Index(line, "---"); idx >= 0 {
+				lines[i] = line[:idx] + autoinstallArg + " " + line[idx:]
+			} else {
+				lines[i] = strings.TrimRight(line, " \t") + " " + autoinstallArg
+			}
+		}
+		break
+	}
+	return strings.Join(lines, "\n")
+}
+
+// BuildAllInOneISO remasters an Ubuntu Server LTS ISO into a single bootable unattended
+// USB ISO with the NoCloud autoinstall seed embedded at /nocloud using xorriso.
+func BuildAllInOneISO(ctx context.Context, ubuntuISOPath, outISOPath string, cfg BuildConfig) error {
+	info, err := os.Stat(ubuntuISOPath)
+	if err != nil {
+		return fmt.Errorf("stat ubuntu ISO %q: %w", ubuntuISOPath, err)
+	}
+	if info.IsDir() {
+		return fmt.Errorf("%w: ubuntu ISO path %q is a directory", core.ErrInvalidInput, ubuntuISOPath)
+	}
+
+	xorrisoPath, err := exec.LookPath("xorriso")
+	if err != nil {
+		return fmt.Errorf("xorriso is required to build a single-USB all-in-one ISO (install with: sudo apt install xorriso)")
+	}
+
+	cfg.BundleInCDROM = true
+	files, err := BuildCIDATAFiles(cfg)
+	if err != nil {
+		return err
+	}
+
+	tmpDir, err := os.MkdirTemp("", "realmkeep-aio-*")
+	if err != nil {
+		return fmt.Errorf("create temp dir: %w", err)
+	}
+	defer os.RemoveAll(tmpDir)
+
+	nocloudDir := filepath.Join(tmpDir, "nocloud")
+	if err := os.MkdirAll(nocloudDir, 0o755); err != nil {
+		return fmt.Errorf("create nocloud dir: %w", err)
+	}
+	for name, data := range files {
+		perm := os.FileMode(0o644)
+		if name == "realmkeep" {
+			perm = 0o755
+		}
+		if err := os.WriteFile(filepath.Join(nocloudDir, name), data, perm); err != nil {
+			return fmt.Errorf("write nocloud file %q: %w", name, err)
+		}
+	}
+
+	grubPath := filepath.Join(tmpDir, "grub.cfg")
+	extractCmd := exec.CommandContext(ctx, xorrisoPath,
+		"-osirrox", "on",
+		"-indev", ubuntuISOPath,
+		"-extract", "/boot/grub/grub.cfg", grubPath,
+	)
+	if out, err := extractCmd.CombinedOutput(); err != nil {
+		return fmt.Errorf("extract /boot/grub/grub.cfg from %q: %w: %s", ubuntuISOPath, err, strings.TrimSpace(string(out)))
+	}
+	if err := os.Chmod(grubPath, 0o644); err != nil {
+		return fmt.Errorf("chmod extracted grub.cfg: %w", err)
+	}
+
+	grubRaw, err := os.ReadFile(grubPath)
+	if err != nil {
+		return fmt.Errorf("read extracted grub.cfg: %w", err)
+	}
+	patchedGrub := PatchGrubCfgForAutoinstall(string(grubRaw))
+	if err := os.WriteFile(grubPath, []byte(patchedGrub), 0o644); err != nil {
+		return fmt.Errorf("write patched grub.cfg: %w", err)
+	}
+
+	if dir := filepath.Dir(outISOPath); dir != "" && dir != "." {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			return fmt.Errorf("create output directory: %w", err)
+		}
+	}
+
+	remasterCmd := exec.CommandContext(ctx, xorrisoPath,
+		"-indev", ubuntuISOPath,
+		"-outdev", outISOPath,
+		"-boot_image", "any", "replay",
+		"-map", nocloudDir, "/nocloud",
+		"-update", grubPath, "/boot/grub/grub.cfg",
+	)
+	if out, err := remasterCmd.CombinedOutput(); err != nil {
+		return fmt.Errorf("remaster ISO with xorriso: %w: %s", err, strings.TrimSpace(string(out)))
+	}
+	return nil
 }
 
 type isoFileEntry struct {

@@ -58,7 +58,7 @@ flowchart TD
 4. **Disk & log guardrails:** Ansible configures Docker JSON log rotation (`max-size: 10m`, `max-file: 3`). The daemon checks free disk headroom before starting backups or SteamCMD downloads and alerts via UI + Discord past 85% usage.
 5. **Bounded auto-rollback on failed changes:** Before any update, config edit, or mod upload, `realmkeep` creates a tagged `pre-update` / `pre-mod` checkpoint (config + world save + prior image digest). If the container crash-loops or fails its startup healthcheck (using a generous game-aware timeout so SteamCMD downloads don't false-trigger), `realmkeep` stops the broken container, **automatically restores the checkpoint** (capped at 1 rollback attempt to prevent infinite loops), restarts the last known good state, and **alerts `@Admin` in Discord** with the plain-English crash diagnosis and log tail.
 6. **Loopback Ansible hardening:** Ephemeral SSH keys are written with `from="127.0.0.1,::1"` restriction, removed via `defer` after each run (and swept on daemon boot), and the Ansible container image is pinned by digest.
-7. **Typed Service Layer + Audit Log:** Every mutating operation (CLI, Web UI, Discord, and future v1.1 MCP) flows through one typed Go service package and writes an entry to SQLite `audit_log`.
+7. **Typed Service Layer + Audit Log:** Every mutating operation (CLI, Web UI, Discord, and opt-in MCP) flows through one typed Go service package and writes an entry to SQLite `audit_log`.
 
 ---
 
@@ -71,6 +71,7 @@ flowchart TD
 | 3 | **Smart "Import Existing World" Dropzone** | Validates uploaded save structure (`level.dat`, `Level.sav`, `.sav`), extracts to the exact container path, fixes `PUID`/`PGID`, and updates world config automatically | Phase 3 |
 | 4 | **Auto-Checkpoint + Auto-Rollback + `@Admin` Discord Alert** | Snapshots before every update/config/mod change; on crash-loop or failed healthcheck, automatically restores last known good state (max 1 retry) and pings `@Admin` in Discord with diagnosis + log tail | Phase 1, 2 & 4 |
 | 5 | **Plain-English Startup Crash Translator** | Deterministic matcher translates common exit codes and logs (OOM `137`, missing Dragonwilds `OWNER_ID`, Java/EULA mismatch, port/permission errors) into actionable fixes—even with AI off | Phase 1, 3 & 4 |
+| 6 | **Opt-In AI Management Layer (MCP Server + Skill Pack)** | Built-in LAN/Tailscale-only Streamable HTTP MCP server (`/mcp`, off by default, scoped bearer token, Advisor Read-Only vs Operator modes, audited to `audit_log`) plus on-demand companion `skills/` runbooks for crash triage, game tuning, and network diagnostics | Phase 3 & 5 |
 
 ---
 
@@ -90,7 +91,7 @@ flowchart TD
 **Goal:** Establish the Go module, SQLite schema, typed service boundaries, and fast local dev/test loop before building features.
 
 * **Deliverables:**
-  * Repo layout (`cmd/realmkeep`, `internal/{core,profile,doctor,docker,ansible,query,updates,diagnose,backup,discord,web,store,config}`, `catalog/`, `dev/`).
+  * Repo layout (`cmd/realmkeep`, `internal/{core,profile,doctor,docker,ansible,query,updates,diagnose,backup,discord,mcp,web,store,config}`, `catalog/`, `skills/`, `dev/`).
   * Core Go interfaces (`Profiler`, `DockerRunner`, `AnsibleRunner`, `Firewall`, `QueryClient`, `UpdateChecker`, `BackupDestination`, `Notifier`).
   * SQLite migrations (`hosts`, `instances`, `port_allocations`, `backups`, `settings`, `audit_log`).
   * `dev/dummy-game` (~5 MB Alpine/Go simulator supporting `FAKE_RAM_MB`, `/sim/join`, `/sim/leave`, `/sim/crash`, Dragonwilds log emulation, mock Palworld REST, fake `appmanifest_*.acf`, and dummy `/data/world` saves).
@@ -140,6 +141,7 @@ flowchart TD
   * Backup browser (list archives & auto-checkpoints, trigger manual backup, download archive in browser, manual restore/delete).
   * Router port-forwarding table + external port reachability test.
   * Declarative `realmkeep.yaml` export/import (secrets redacted or passphrase-encrypted via `age`).
+  * **Opt-In AI Management Layer (MCP Server + Skill Pack):** Built-in Streamable HTTP MCP server at `/mcp` (disabled by default; LAN/Tailscale-only with scoped bearer token) supporting **Advisor / Read-Only** (default) and **Operator** (validated config edits with auto-checkpoint/rollback, start/stop/restart, backups, updates) modes, hard-blocking destructive actions (no raw shell, no world/instance wipes, no auth/firewall disabling, no secret exfiltration), logging every call to `audit_log`, paired with Web UI `/settings` controls, a **"Connect Any Agent"** setup dialog, and an on-demand `skills/` bundle (`SKILL.md` + runbooks for crash triage, game tuning, and network diagnostics).
 * **Exit Criteria:** Full setup, deployment, config edit, world save import, backup download, auto-rollback banner, and `realmkeep.yaml` export/import succeed via browser with zero external frontend runtime.
 
 ---
@@ -172,16 +174,12 @@ flowchart TD
 
 ## 7. v1.1 Milestones (Post-v1 Fast Follows)
 
-Once v1 is stable and running on real hardware, the interfaces built in Phases 0–5 unlock three clean follow-ups:
+Once v1 is stable and running on real hardware, the interfaces built in Phases 0–5 unlock two clean follow-ups:
 
 1. **Cloud & LAN Offsite Backups (`rclone`):**
    * Implement `BackupDestination` with an `rclone` adapter supporting **OneDrive**, **Google Drive**, S3/B2, and SMB/SFTP shares configured from the Web UI.
    * Add `realmkeep backup pull` workstation CLI command for one-command LAN backup mirroring.
-2. **Opt-In AI Management Layer (MCP Server + Skill Pack):**
-   * Off by default; enabled via Web UI toggle (LAN/Tailscale-only + scoped bearer token) with **Read-Only / Advisor** (default) and **Operator** (validated config edits with auto-checkpoint/rollback, start/stop, updates) modes.
-   * Hard-blocked destructive actions (no raw shell, no world wipes, no auth/firewall disabling, no secret exfiltration); every call logged to `audit_log`.
-   * Companion `skills/` bundle (`SKILL.md` + runbooks) for crash/mod log triage (building on the deterministic crash translator), natural-language game INI tuning, and connectivity diagnostics.
-3. **Multi-Host Expansion (Future v2):**
+2. **Multi-Host Expansion (Future v2):**
    * Leverage the existing `host_id` schema and SSH-based disposable Ansible runner to register secondary Ubuntu nodes under one Web UI and Discord bot.
 
 ---

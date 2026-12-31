@@ -1,0 +1,110 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  goreleaser:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Run GoReleaser
+        uses: goreleaser/goreleaser-action@v6
+        with:
+          version: "~> v2"
+          args: release --clean
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Package companion skills bundle
+        run: |
+          ROOT_DIR="$(pwd)"
+          (cd skills && tar -czf "${ROOT_DIR}/dist/realmkeep-skills.tar.gz" *)
+          (cd dist && sha256sum realmkeep-skills.tar.gz >> SHA256SUMS)
+
+      - name: Upload skills bundle and updated checksums
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release upload "${GITHUB_REF_NAME}" \
+            dist/realmkeep-skills.tar.gz \
+            dist/SHA256SUMS \
+            --clobber
+
+  installer-iso:
+    needs: goreleaser
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Install xorriso
+        run: sudo apt-get update && sudo apt-get install -y xorriso
+
+      - name: Build and split pre-built unattended installer ISO
+        run: |
+          go build -trimpath -ldflags="-s -w -X main.version=${GITHUB_REF_NAME}" -o bin/realmkeep ./cmd/realmkeep
+          ./bin/realmkeep usb --out realmkeep-installer.iso --no-flash --no-wait
+          sha256sum realmkeep-installer.iso > realmkeep-installer.iso.sha256
+          split -b 1800M -d -a 2 realmkeep-installer.iso realmkeep-installer.iso.part
+          python3 - <<'PY'
+          import glob, hashlib, json, os
+
+          def file_sha256(path):
+              h = hashlib.sha256()
+              with open(path, "rb") as f:
+                  for chunk in iter(lambda: f.read(1024 * 1024), b""):
+                      h.update(chunk)
+              return h.hexdigest()
+
+          iso_name = "realmkeep-installer.iso"
+          parts = []
+          for p in sorted(glob.glob(f"{iso_name}.part*")):
+              parts.append({
+                  "name": os.path.basename(p),
+                  "size": os.path.getsize(p),
+                  "sha256": file_sha256(p),
+              })
+
+          manifest = {
+              "version": os.environ["GITHUB_REF_NAME"],
+              "filename": iso_name,
+              "size": os.path.getsize(iso_name),
+              "sha256": file_sha256(iso_name),
+              "parts": parts,
+          }
+          with open(f"{iso_name}.json", "w", encoding="utf-8") as f:
+              json.dump(manifest, f, indent=2)
+              f.write("\n")
+          PY
+
+      - name: Upload split installer ISO assets to GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release upload "${GITHUB_REF_NAME}" \
+            realmkeep-installer.iso.json \
+            realmkeep-installer.iso.sha256 \
+            realmkeep-installer.iso.part* \
+            --clobber

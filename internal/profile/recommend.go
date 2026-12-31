@@ -11,6 +11,10 @@ import (
 // Recommend derives storage paths, OS RAM reserve, and per-game resource caps using
 // the embedded game catalog manifests.
 func (p *LinuxProfiler) Recommend(prof *core.HostProfile) (*core.ProfileRecommendation, error) {
+	return recommendWithEmbeddedCatalog(prof)
+}
+
+func recommendWithEmbeddedCatalog(prof *core.HostProfile) (*core.ProfileRecommendation, error) {
 	reg, err := catalog.NewRegistry()
 	if err != nil {
 		return RecommendWithCatalog(prof, defaultGameManifests())

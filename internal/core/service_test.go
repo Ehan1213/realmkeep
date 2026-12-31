@@ -1974,3 +1974,453 @@ func TestBackupQuiescencePostHooksDeferredAndTrackerReset(t *testing.T) {
 		t.Fatalf("expected PlayerTrackerResetter.Reset called on restart and stop for %s, got %v", dw.ID, resets)
 	}
 }
+
+func TestDeployCustomInstanceDynamicImageAndPorts(t *testing.T) {
+	env := setupTestEnv(t, 16384)
+	actor := core.Actor{Type: core.ActorWeb, ID: "admin"}
+
+	// Missing IMAGE must fail.
+	if _, _, err := env.svc.DeployInstance(env.ctx, actor, core.DeployInstanceRequest{
+		HostID: "local",
+		Slug:   "custom-missing-img",
+		GameID: "custom",
+		Config: map[string]string{"PORTS": "7777:7777/udp"},
+	}); !errors.Is(err, core.ErrInvalidInput) {
+		t.Fatalf("expected ErrInvalidInput for missing IMAGE, got %v", err)
+	}
+
+	// Invalid PORTS must fail.
+	if _, _, err := env.svc.DeployInstance(env.ctx, actor, core.DeployInstanceRequest{
+		HostID: "local",
+		Slug:   "custom-bad-port",
+		GameID: "custom",
+		Config: map[string]string{
+			"IMAGE": "cm2network/valheim:latest",
+			"PORTS": "99999:7777/udp",
+		},
+	}); !errors.Is(err, core.ErrInvalidInput) {
+		t.Fatalf("expected ErrInvalidInput for invalid port, got %v", err)
+	}
+
+	inst, allocs, err := env.svc.DeployInstance(env.ctx, actor, core.DeployInstanceRequest{
+		HostID: "local",
+		Slug:   "custom-valheim",
+		GameID: "custom",
+		Config: map[string]string{
+			"IMAGE":     "cm2network/valheim:latest",
+			"PORTS":     "2456:2456/udp, 2457:2457/tcp, 9000:9000/tcp:internal",
+			"DATA_PATH": "/config",
+			"COMMAND":   "./start.sh",
+		},
+		Env: map[string]string{
+			"SERVER_NAME": "My Valheim",
+		},
+		RAMReservationMB: 2048,
+		RAMLimitMB:       4096,
+		CPULimit:         2.0,
+	})
+	if err != nil {
+		t.Fatalf("DeployInstance(custom) error = %v", err)
+	}
+	if inst.Image != "cm2network/valheim:latest" {
+		t.Fatalf("inst.Image = %q, want cm2network/valheim:latest", inst.Image)
+	}
+	if len(allocs) != 3 {
+		t.Fatalf("expected 3 port allocations, got %d: %+v", len(allocs), allocs)
+	}
+	var sawUDP, sawTCP, sawInternal bool
+	for _, p := range allocs {
+		switch p.ContainerPort {
+		case 2456:
+			sawUDP = p.Protocol == "udp" && p.HostPort == 2456 && p.BindAddr == "0.0.0.0"
+		case 2457:
+			sawTCP = p.Protocol == "tcp" && p.HostPort == 2457 && p.BindAddr == "0.0.0.0"
+		case 9000:
+			sawInternal = p.Protocol == "tcp" && p.HostPort == 9000 && p.BindAddr == "127.0.0.1"
+		}
+	}
+	if !sawUDP || !sawTCP || !sawInternal {
+		t.Fatalf("unexpected port allocations: %+v", allocs)
+	}
+
+	env.docker.mu.Lock()
+	ctr := env.docker.containers[inst.ID]
+	composeStr := string(ctr.composeYAML)
+	env.docker.mu.Unlock()
+	for _, want := range []string{
+		`image: "cm2network/valheim:latest"`,
+		`command: "./start.sh"`,
+		`"0.0.0.0:2456:2456/udp"`,
+		`"127.0.0.1:9000:9000/tcp"`,
+		`:/config"`,
+		`SERVER_NAME: "My Valheim"`,
+	} {
+		if !strings.Contains(composeStr, want) {
+			t.Errorf("expected compose YAML to contain %s, got:\n%s", want, composeStr)
+		}
+	}
+}
+
+func TestUpdateInstanceResources(t *testing.T) {
+	env := setupTestEnv(t, 16384)
+	actor := core.Actor{Type: core.ActorWeb, ID: "admin"}
+
+	inst, _, err := env.svc.DeployInstance(env.ctx, actor, core.DeployInstanceRequest{
+		HostID:           "local",
+		Slug:             "mc-resize",
+		GameID:           "minecraft",
+		DisplayName:      "Initial MC",
+		RAMReservationMB: 2048,
+		RAMLimitMB:       3072,
+		CPULimit:         2.0,
+		IdleTimeoutMin:   15,
+		AutoStart:        false,
+		Config:           map[string]string{"EULA": "TRUE", "MEMORY": "auto"},
+		StartAfterDeploy: true,
+	})
+	if err != nil {
+		t.Fatalf("DeployInstance: %v", err)
+	}
+
+	// Capture initial started_at so we can verify metadata-only edits do NOT restart.
+	env.docker.mu.Lock()
+	initialStart := env.docker.containers[inst.ID].info.StartedAt
+	env.docker.mu.Unlock()
+
+	time.Sleep(15 * time.Millisecond)
+
+	// 1. Metadata-only update: must NOT restart container.
+	newName := "Renamed MC"
+	newIdle := 45
+	newAuto := true
+	updated, err := env.svc.UpdateInstanceResources(env.ctx, actor, core.UpdateResourcesRequest{
+		InstanceID:     inst.ID,
+		DisplayName:    &newName,
+		IdleTimeoutMin: &newIdle,
+		AutoStart:      &newAuto,
+	})
+	if err != nil {
+		t.Fatalf("UpdateInstanceResources(metadata): %v", err)
+	}
+	if updated.DisplayName != "Renamed MC" || updated.IdleTimeoutMin != 45 || !updated.AutoStart {
+		t.Fatalf("unexpected metadata update result: %+v", updated)
+	}
+	env.docker.mu.Lock()
+	afterMetaStart := env.docker.containers[inst.ID].info.StartedAt
+	env.docker.mu.Unlock()
+	if !afterMetaStart.Equal(initialStart) {
+		t.Fatalf("metadata-only update should not restart container (started_at changed from %v to %v)", initialStart, afterMetaStart)
+	}
+
+	// 2. Invalid resource values rejected.
+	badLimit := int64(1024)
+	if _, err := env.svc.UpdateInstanceResources(env.ctx, actor, core.UpdateResourcesRequest{
+		InstanceID: inst.ID,
+		RAMLimitMB: &badLimit,
+	}); !errors.Is(err, core.ErrInvalidInput) {
+		t.Fatalf("expected ErrInvalidInput for RAMLimitMB < RAMReservationMB, got %v", err)
+	}
+	badCPU := float64(0)
+	if _, err := env.svc.UpdateInstanceResources(env.ctx, actor, core.UpdateResourcesRequest{
+		InstanceID: inst.ID,
+		CPULimit:   &badCPU,
+	}); !errors.Is(err, core.ErrInvalidInput) {
+		t.Fatalf("expected ErrInvalidInput for CPULimit=0, got %v", err)
+	}
+
+	// 3. RAM/CPU change on running instance: re-renders compose.yml and restarts cleanly.
+	newRes := int64(2560)
+	newLim := int64(4096)
+	newCPU := 3.5
+	resized, err := env.svc.UpdateInstanceResources(env.ctx, actor, core.UpdateResourcesRequest{
+		InstanceID:       inst.ID,
+		RAMReservationMB: &newRes,
+		RAMLimitMB:       &newLim,
+		CPULimit:         &newCPU,
+	})
+	if err != nil {
+		t.Fatalf("UpdateInstanceResources(compute): %v", err)
+	}
+	if resized.Status != core.StatusRunning {
+		t.Fatalf("expected running after resize, got %s", resized.Status)
+	}
+	if resized.RAMReservationMB != 2560 || resized.RAMLimitMB != 4096 || resized.CPULimit != 3.5 {
+		t.Fatalf("unexpected compute fields: %+v", resized)
+	}
+
+	env.docker.mu.Lock()
+	afterResizeStart := env.docker.containers[inst.ID].info.StartedAt
+	composeStr := string(env.docker.containers[inst.ID].composeYAML)
+	env.docker.mu.Unlock()
+	if !afterResizeStart.After(initialStart) {
+		t.Fatalf("expected container restart on compute change (initial=%v after=%v)", initialStart, afterResizeStart)
+	}
+	for _, want := range []string{
+		`mem_limit: "4096m"`,
+		`mem_reservation: "2560m"`,
+		`cpus: 3.5`,
+		`MEMORY: "3G"`,
+	} {
+		if !strings.Contains(composeStr, want) {
+			t.Errorf("expected resized compose YAML to contain %s, got:\n%s", want, composeStr)
+		}
+	}
+}
+
+func TestMinecraftAutoMemoryOnDeploy(t *testing.T) {
+	env := setupTestEnv(t, 16384)
+	actor := core.Actor{Type: core.ActorWeb, ID: "admin"}
+
+	inst, _, err := env.svc.DeployInstance(env.ctx, actor, core.DeployInstanceRequest{
+		HostID:           "local",
+		Slug:             "mc-auto-mem",
+		GameID:           "minecraft",
+		RAMReservationMB: 2048,
+		RAMLimitMB:       3584,
+		CPULimit:         2.0,
+		Config:           map[string]string{"EULA": "TRUE", "MEMORY": "auto"},
+	})
+	if err != nil {
+		t.Fatalf("DeployInstance(mc-auto-mem): %v", err)
+	}
+
+	env.docker.mu.Lock()
+	composeStr := string(env.docker.containers[inst.ID].composeYAML)
+	env.docker.mu.Unlock()
+	if !strings.Contains(composeStr, `MEMORY: "2560M"`) {
+		t.Fatalf("expected auto-derived MEMORY: \"2560M\" for 3584MB limit, got:\n%s", composeStr)
+	}
+}
+
+func TestScheduledBackups_DailyScheduleIdempotencyRetentionAndDisable(t *testing.T) {
+	env := setupTestEnv(t, 16384)
+	actor := core.Actor{Type: core.ActorWeb, ID: "admin"}
+
+	setNow := func(ts time.Time) {
+		env.nowMu.Lock()
+		env.nowTime = ts
+		env.nowMu.Unlock()
+	}
+
+	instWithData, _, err := env.svc.DeployInstance(env.ctx, actor, core.DeployInstanceRequest{
+		HostID:        "local",
+		Slug:          "sched-ok",
+		GameID:        "dummy",
+		PortOverrides: map[string]int{"rest": 18290},
+	})
+	if err != nil {
+		t.Fatalf("deploy sched-ok: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(instWithData.DataDir, "world.dat"), []byte("WORLD"), 0o644); err != nil {
+		t.Fatalf("seed world.dat: %v", err)
+	}
+
+	instMissingDir, _, err := env.svc.DeployInstance(env.ctx, actor, core.DeployInstanceRequest{
+		HostID:        "local",
+		Slug:          "sched-missing",
+		GameID:        "dummy",
+		PortOverrides: map[string]int{"rest": 18291},
+	})
+	if err != nil {
+		t.Fatalf("deploy sched-missing: %v", err)
+	}
+	if err := os.RemoveAll(instMissingDir.DataDir); err != nil {
+		t.Fatalf("remove missing instance data dir: %v", err)
+	}
+
+	// Configure retention_count=2 while leaving schedule_enabled and schedule_hour unset
+	// to verify defaults (enabled=true, hour=4).
+	if err := env.svc.SetSetting(env.ctx, actor, core.Setting{
+		Key:   "backup.retention_count",
+		Value: "2",
+	}); err != nil {
+		t.Fatalf("set backup.retention_count: %v", err)
+	}
+
+	// 1. Before schedule_hour (03:30): must NOT run backups.
+	setNow(time.Date(2026, 12, 30, 3, 30, 0, 0, time.Local))
+	if err := env.svc.RunScheduledBackupsOnce(env.ctx); err != nil {
+		t.Fatalf("RunScheduledBackupsOnce(03:30): %v", err)
+	}
+	if bkps, err := env.svc.ListBackups(env.ctx, instWithData.ID); err != nil || len(bkps) != 0 {
+		t.Fatalf("expected 0 backups before schedule_hour, got len=%d err=%v", len(bkps), err)
+	}
+	if _, err := env.svc.GetSetting(env.ctx, "backup.last_scheduled_date"); !errors.Is(err, core.ErrNotFound) {
+		t.Fatalf("expected backup.last_scheduled_date unset before schedule_hour, got err=%v", err)
+	}
+
+	// 2. At/after schedule_hour (04:05): creates scheduled backup for existing DataDir,
+	// skips missing DataDir, and records backup.last_scheduled_date.
+	setNow(time.Date(2026, 12, 30, 4, 5, 0, 0, time.Local))
+	if err := env.svc.RunScheduledBackupsOnce(env.ctx); err != nil {
+		t.Fatalf("RunScheduledBackupsOnce(04:05 day 1): %v", err)
+	}
+	day1Backups, err := env.svc.ListBackups(env.ctx, instWithData.ID)
+	if err != nil {
+		t.Fatalf("ListBackups(day 1): %v", err)
+	}
+	if len(day1Backups) != 1 {
+		t.Fatalf("expected 1 scheduled backup on day 1, got %d", len(day1Backups))
+	}
+	if day1Backups[0].Kind != core.BackupKindScheduled || day1Backups[0].Tag != "daily" {
+		t.Fatalf("expected kind=%q tag=%q, got kind=%q tag=%q", core.BackupKindScheduled, "daily", day1Backups[0].Kind, day1Backups[0].Tag)
+	}
+	if missingBkps, err := env.svc.ListBackups(env.ctx, instMissingDir.ID); err != nil || len(missingBkps) != 0 {
+		t.Fatalf("expected 0 backups for instance with missing DataDir, got len=%d err=%v", len(missingBkps), err)
+	}
+	lastDate, err := env.svc.GetSetting(env.ctx, "backup.last_scheduled_date")
+	if err != nil || lastDate == nil || lastDate.Value != "2026-12-30" {
+		t.Fatalf("expected backup.last_scheduled_date=2026-12-30, got %+v err=%v", lastDate, err)
+	}
+	day1ID := day1Backups[0].ID
+	day1Archive := day1Backups[0].ArchivePath
+
+	// 3. Running again on the same day (05:00): idempotent, must NOT create a second backup.
+	setNow(time.Date(2026, 12, 30, 5, 0, 0, 0, time.Local))
+	if err := env.svc.RunScheduledBackupsOnce(env.ctx); err != nil {
+		t.Fatalf("RunScheduledBackupsOnce(05:00 same day): %v", err)
+	}
+	sameDayBackups, err := env.svc.ListBackups(env.ctx, instWithData.ID)
+	if err != nil {
+		t.Fatalf("ListBackups(same day): %v", err)
+	}
+	if len(sameDayBackups) != 1 || sameDayBackups[0].ID != day1ID {
+		t.Fatalf("expected same-day run to be idempotent, got %+v", sameDayBackups)
+	}
+
+	// 4. Next day at 04:05: creates another backup; Day 3 enforces backup.retention_count=2.
+	setNow(time.Date(2026, 12, 31, 4, 5, 0, 0, time.Local))
+	if err := env.svc.RunScheduledBackupsOnce(env.ctx); err != nil {
+		t.Fatalf("RunScheduledBackupsOnce(04:05 day 2): %v", err)
+	}
+	day2Backups, err := env.svc.ListBackups(env.ctx, instWithData.ID)
+	if err != nil {
+		t.Fatalf("ListBackups(day 2): %v", err)
+	}
+	if len(day2Backups) != 2 {
+		t.Fatalf("expected 2 backups after day 2, got %d", len(day2Backups))
+	}
+	if st, err := env.svc.GetSetting(env.ctx, "backup.last_scheduled_date"); err != nil || st.Value != "2026-12-31" {
+		t.Fatalf("expected backup.last_scheduled_date=2026-12-31, got %+v err=%v", st, err)
+	}
+
+	setNow(time.Date(2027, 1, 1, 4, 5, 0, 0, time.Local))
+	if err := env.svc.RunScheduledBackupsOnce(env.ctx); err != nil {
+		t.Fatalf("RunScheduledBackupsOnce(04:05 day 3): %v", err)
+	}
+	day3Backups, err := env.svc.ListBackups(env.ctx, instWithData.ID)
+	if err != nil {
+		t.Fatalf("ListBackups(day 3): %v", err)
+	}
+	if len(day3Backups) != 2 {
+		t.Fatalf("expected retention_count=2 to prune day 3 backups to 2, got %d", len(day3Backups))
+	}
+	for _, b := range day3Backups {
+		if b.ID == day1ID {
+			t.Fatalf("expected oldest backup %s to be pruned by retention_count=2", day1ID)
+		}
+	}
+	if _, statErr := os.Stat(day1Archive); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("expected pruned archive %s to be deleted from disk, got err=%v", day1Archive, statErr)
+	}
+
+	// 5. When backup.schedule_enabled="false": must NOT run backups even at 04:05 on a new day.
+	if err := env.svc.SetSetting(env.ctx, actor, core.Setting{
+		Key:   "backup.schedule_enabled",
+		Value: "false",
+	}); err != nil {
+		t.Fatalf("disable backup.schedule_enabled: %v", err)
+	}
+	setNow(time.Date(2027, 1, 2, 4, 5, 0, 0, time.Local))
+	if err := env.svc.RunScheduledBackupsOnce(env.ctx); err != nil {
+		t.Fatalf("RunScheduledBackupsOnce(disabled): %v", err)
+	}
+	day4Backups, err := env.svc.ListBackups(env.ctx, instWithData.ID)
+	if err != nil {
+		t.Fatalf("ListBackups(day 4): %v", err)
+	}
+	if len(day4Backups) != 2 || day4Backups[0].ID != day3Backups[0].ID || day4Backups[1].ID != day3Backups[1].ID {
+		t.Fatalf("expected no new backup when schedule_enabled=false, got %+v", day4Backups)
+	}
+	if st, err := env.svc.GetSetting(env.ctx, "backup.last_scheduled_date"); err != nil || st.Value != "2027-01-01" {
+		t.Fatalf("expected backup.last_scheduled_date unchanged at 2027-01-01 when disabled, got %+v err=%v", st, err)
+	}
+}
+
+func TestRestoreBackupPreservesExcludedRuntimeDirs(t *testing.T) {
+	env := setupTestEnv(t, 16384)
+	actor := core.Actor{Type: core.ActorCLI, ID: "test-restore-exclude"}
+
+	inst, _, err := env.svc.DeployInstance(env.ctx, actor, core.DeployInstanceRequest{
+		HostID:           "local",
+		Slug:             "pal-restore-test",
+		GameID:           "palworld",
+		DisplayName:      "Palworld Restore Test",
+		RAMReservationMB: 4096,
+		RAMLimitMB:       6144,
+		CPULimit:         2.0,
+		StartAfterDeploy: false,
+	})
+	if err != nil {
+		t.Fatalf("DeployInstance: %v", err)
+	}
+
+	// Populate both save data (backed up) and excluded runtime binaries (Pal/Binaries, Engine, linux64).
+	savePath := filepath.Join(inst.DataDir, "Pal", "Saved", "SaveGames", "0", "Level.sav")
+	binPath := filepath.Join(inst.DataDir, "Pal", "Binaries", "Linux", "PalServer-Linux-Shipping")
+	enginePath := filepath.Join(inst.DataDir, "Engine", "Binaries", "lib.so")
+	linux64Path := filepath.Join(inst.DataDir, "linux64", "steamclient.so")
+
+	for p, body := range map[string]string{
+		savePath:    "good-save-v1",
+		binPath:     "palworld-binary-payload",
+		enginePath:  "engine-lib-payload",
+		linux64Path: "steamclient-payload",
+	} {
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", p, err)
+		}
+		if err := os.WriteFile(p, []byte(body), 0o644); err != nil {
+			t.Fatalf("write %s: %v", p, err)
+		}
+	}
+
+	bkp, err := env.svc.BackupInstance(env.ctx, actor, inst.ID, core.BackupKindManual, "before-mutation")
+	if err != nil {
+		t.Fatalf("BackupInstance: %v", err)
+	}
+
+	// Mutate save data and add a stale non-excluded file that should be removed on restore.
+	if err := os.WriteFile(savePath, []byte("corrupted-save-v2"), 0o644); err != nil {
+		t.Fatalf("mutate save: %v", err)
+	}
+	staleFile := filepath.Join(inst.DataDir, "Pal", "Saved", "stale.tmp")
+	if err := os.WriteFile(staleFile, []byte("stale"), 0o644); err != nil {
+		t.Fatalf("write stale file: %v", err)
+	}
+
+	if err := env.svc.RestoreBackup(env.ctx, actor, bkp.ID); err != nil {
+		t.Fatalf("RestoreBackup: %v", err)
+	}
+
+	// Save file must be restored to v1.
+	gotSave, err := os.ReadFile(savePath)
+	if err != nil || string(gotSave) != "good-save-v1" {
+		t.Fatalf("savePath = %q (err=%v), want good-save-v1", string(gotSave), err)
+	}
+	// Stale non-excluded file must be gone.
+	if _, err := os.Stat(staleFile); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected stale file removed after restore, got err=%v", err)
+	}
+	// Excluded runtime directories must be preserved across restore!
+	for p, want := range map[string]string{
+		binPath:     "palworld-binary-payload",
+		enginePath:  "engine-lib-payload",
+		linux64Path: "steamclient-payload",
+	} {
+		got, err := os.ReadFile(p)
+		if err != nil || string(got) != want {
+			t.Fatalf("preserved runtime file %s = %q (err=%v), want %q", p, string(got), err, want)
+		}
+	}
+}

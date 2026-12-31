@@ -121,7 +121,7 @@ func (s *Service) UpdateInstanceConfig(ctx context.Context, actor Actor, instanc
 	}
 	if checkPath != "" {
 		if err := s.checkDiskHeadroom(ctx, checkPath); err != nil {
-			_ = s.RecordAudit(ctx, actor, inst.HostID, inst.ID, "instance.update", "instance", inst.ID, "error", err.Error(), nil)
+			_ = s.RecordAudit(ctx, actor, inst.HostID, inst.ID, "instance.config_update", "instance", inst.ID, "error", err.Error(), nil)
 			return nil, err
 		}
 	}
@@ -195,7 +195,7 @@ func (s *Service) UploadMod(ctx context.Context, actor Actor, instanceID, filena
 	}
 	if checkPath != "" {
 		if err := s.checkDiskHeadroom(ctx, checkPath); err != nil {
-			_ = s.RecordAudit(ctx, actor, inst.HostID, inst.ID, "instance.update", "instance", inst.ID, "error", err.Error(), nil)
+			_ = s.RecordAudit(ctx, actor, inst.HostID, inst.ID, "instance.mod_upload", "instance", inst.ID, "error", err.Error(), nil)
 			return nil, err
 		}
 	}
@@ -272,6 +272,19 @@ func (s *Service) ImportWorld(ctx context.Context, actor Actor, instanceID, file
 	}
 	if strings.TrimSpace(manifest.SaveImport.TargetSubdir) == "" {
 		return nil, nil, fmt.Errorf("%w: game %s does not define save_import.target_subdir", ErrInvalidInput, initial.GameID)
+	}
+
+	checkPath := strings.TrimSpace(initial.DataDir)
+	if checkPath == "" {
+		if host, hErr := s.deps.Store.GetHost(ctx, initial.HostID); hErr == nil && host != nil {
+			checkPath = host.DataPath
+		}
+	}
+	if checkPath != "" {
+		if err := s.checkDiskHeadroom(ctx, checkPath); err != nil {
+			_ = s.RecordAudit(ctx, actor, initial.HostID, initial.ID, "instance.world_import", "instance", initial.ID, "error", err.Error(), nil)
+			return nil, nil, err
+		}
 	}
 
 	tmpDir, err := os.MkdirTemp("", "realmkeep-import-*")
@@ -695,6 +708,10 @@ func (s *Service) redeployComposeLocked(ctx context.Context, inst *Instance) err
 	return err
 }
 
+type backupExcludeReporter interface {
+	ExcludedPaths() []string
+}
+
 func (s *Service) restoreArchiveClean(ctx context.Context, archivePath, targetDir string) error {
 	cleanTarget := filepath.Clean(targetDir)
 	backupOld := cleanTarget + ".pre-restore-tmp"
@@ -729,7 +746,74 @@ func (s *Service) restoreArchiveClean(ctx context.Context, archivePath, targetDi
 		return err
 	}
 	if hadExisting {
+		if reporter, ok := s.deps.BackupDest.(backupExcludeReporter); ok {
+			if preserveErr := s.preserveExcludedDirs(backupOld, cleanTarget, reporter.ExcludedPaths()); preserveErr != nil {
+				_ = os.RemoveAll(cleanTarget)
+				_ = os.Rename(backupOld, cleanTarget)
+				return preserveErr
+			}
+		}
 		_ = os.RemoveAll(backupOld)
+	}
+	return nil
+}
+
+// preserveExcludedDirs moves excluded runtime directories (such as Pal/Binaries, Engine, linux64)
+// from the pre-restore directory back into the freshly restored target directory when they were
+// omitted from the backup archive.
+func (s *Service) preserveExcludedDirs(backupOld, cleanTarget string, excludedPaths []string) error {
+	type movedDir struct {
+		oldPath string
+		newPath string
+	}
+	var moved []movedDir
+	revert := func() {
+		for i := len(moved) - 1; i >= 0; i-- {
+			_ = os.Rename(moved[i].newPath, moved[i].oldPath)
+		}
+	}
+
+	for _, raw := range excludedPaths {
+		rel := strings.Trim(strings.ReplaceAll(strings.TrimSpace(raw), "\\", "/"), "/")
+		if rel == "" {
+			continue
+		}
+		cleaned := filepath.Clean(filepath.FromSlash(rel))
+		if cleaned == "." || cleaned == ".." || filepath.IsAbs(cleaned) || strings.HasPrefix(cleaned, ".."+string(filepath.Separator)) {
+			continue
+		}
+
+		oldPath := filepath.Join(backupOld, cleaned)
+		info, err := os.Lstat(oldPath)
+		if err != nil {
+			if os.IsNotExist(err) {
+				continue
+			}
+			revert()
+			return fmt.Errorf("stat preserved dir %s: %w", rel, err)
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			continue
+		}
+
+		newPath := filepath.Join(cleanTarget, cleaned)
+		if _, err := os.Lstat(newPath); err == nil {
+			// The restored archive already populated this path; keep the archive copy.
+			continue
+		} else if !os.IsNotExist(err) {
+			revert()
+			return fmt.Errorf("stat target path %s: %w", rel, err)
+		}
+
+		if err := ensureOwnedDirHierarchy(cleanTarget, filepath.Dir(newPath), s.chown); err != nil {
+			revert()
+			return fmt.Errorf("prepare parent for preserved dir %s: %w", rel, err)
+		}
+		if err := os.Rename(oldPath, newPath); err != nil {
+			revert()
+			return fmt.Errorf("preserve excluded dir %s across restore: %w", rel, err)
+		}
+		moved = append(moved, movedDir{oldPath: oldPath, newPath: newPath})
 	}
 	return nil
 }

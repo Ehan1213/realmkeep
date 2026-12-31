@@ -9,6 +9,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"strconv"
 	"strings"
@@ -248,12 +249,27 @@ func isHTTPSRequest(r *http.Request) bool {
 	if r.TLS != nil {
 		return true
 	}
+	if !isLoopbackRemoteAddr(r.RemoteAddr) {
+		return false
+	}
 	xfp := strings.TrimSpace(r.Header.Get("X-Forwarded-Proto"))
 	if xfp == "" {
 		return false
 	}
 	first := strings.TrimSpace(strings.Split(xfp, ",")[0])
 	return strings.EqualFold(first, "https")
+}
+
+func isLoopbackRemoteAddr(remoteAddr string) bool {
+	host := strings.TrimSpace(remoteAddr)
+	if host == "" {
+		return false
+	}
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		host = h
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
 }
 
 type loginPageData struct {

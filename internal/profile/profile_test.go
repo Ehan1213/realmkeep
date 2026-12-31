@@ -38,6 +38,16 @@ func TestHardwareFixtures(t *testing.T) {
 		if rec.DataPath != "/srv/realmkeep/games" || rec.BackupPath != "/srv/realmkeep/backups" {
 			t.Fatalf("unexpected paths: data=%s backup=%s", rec.DataPath, rec.BackupPath)
 		}
+		pal, ok := rec.GameCaps["palworld"]
+		if !ok {
+			t.Fatalf("expected FixtureProfiler.Recommend to populate GameCaps with palworld, got %+v", rec.GameCaps)
+		}
+		if pal.Warning == "" {
+			t.Fatalf("expected Palworld RAM warning on 8GB fixture host, got empty")
+		}
+		if _, ok := rec.GameCaps["minecraft"]; !ok {
+			t.Fatalf("expected FixtureProfiler.Recommend to populate GameCaps with minecraft, got %+v", rec.GameCaps)
+		}
 	})
 
 	t.Run("32gb-nvme-hdd", func(t *testing.T) {
@@ -60,7 +70,39 @@ func TestHardwareFixtures(t *testing.T) {
 		if rec.DataPath != "/srv/realmkeep/games" || rec.BackupPath != "/mnt/hdd/realmkeep/backups" {
 			t.Fatalf("expected HDD backup path, got data=%s backup=%s", rec.DataPath, rec.BackupPath)
 		}
+		pal, ok := rec.GameCaps["palworld"]
+		if !ok {
+			t.Fatalf("expected FixtureProfiler.Recommend to populate GameCaps with palworld, got %+v", rec.GameCaps)
+		}
+		if pal.Warning != "" {
+			t.Fatalf("expected no Palworld warning on 32GB fixture host, got %q", pal.Warning)
+		}
+		if pal.RAMReservationMB != 6144 || pal.RAMLimitMB != 12288 {
+			t.Fatalf("unexpected palworld cap on 32GB fixture host: %+v", pal)
+		}
 	})
+}
+
+func TestRecommendSkipsBootEFIAndVFAT(t *testing.T) {
+	p := &core.HostProfile{
+		RAMTotalMB: 16384,
+		CPUCores:   4,
+		BlockDevices: []core.BlockDevice{
+			{Name: "nvme0n1p1", Path: "/dev/nvme0n1p1", Rotational: false, Transport: "nvme", MountPoint: "/boot/efi", FSType: "vfat", SizeBytes: 1 << 30},
+			{Name: "nvme0n1p2", Path: "/dev/nvme0n1p2", Rotational: false, Transport: "nvme", MountPoint: "/", FSType: "ext4", SizeBytes: 24 << 30},
+			{Name: "sda", Path: "/dev/sda", Rotational: true, Transport: "sata", MountPoint: "/mnt/hdd", FSType: "ext4", SizeBytes: 40 << 30},
+		},
+	}
+	rec, err := profile.RecommendBaseline(p)
+	if err != nil {
+		t.Fatalf("RecommendBaseline: %v", err)
+	}
+	if rec.DataPath != "/srv/realmkeep/games" {
+		t.Fatalf("expected DataPath /srv/realmkeep/games (skipping /boot/efi), got %q", rec.DataPath)
+	}
+	if rec.BackupPath != "/mnt/hdd/realmkeep/backups" {
+		t.Fatalf("expected BackupPath /mnt/hdd/realmkeep/backups, got %q", rec.BackupPath)
+	}
 }
 
 func TestLinuxProfilerProfile(t *testing.T) {

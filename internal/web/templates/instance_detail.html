@@ -1,16 +1,55 @@
 {{define "title"}}{{.Instance.DisplayName}} — realmkeep{{end}}
 {{define "content"}}
+<div style="margin-bottom:0.6rem;">
+  <a href="/" class="muted" style="font-size:0.88rem;">&larr; Back to Dashboard</a>
+</div>
+
 <div class="card">
   <div style="display:flex; justify-content:space-between; align-items:flex-start; flex-wrap:wrap; gap:0.75rem;">
     <div>
       <h2 style="margin-bottom:0.2rem;">{{.Instance.DisplayName}}</h2>
-      <div class="muted mono">{{.Instance.Slug}} · {{.Instance.GameID}} · {{.Instance.Image}}</div>
+      <div class="muted mono">{{.Instance.Slug}} · {{.Instance.GameID}}</div>
     </div>
     <div>
       <span class="badge {{.Instance.Status}}">{{.Instance.Status}}</span>
       {{if .Instance.UpdateAvailable}}<span class="badge info">Update Available ({{.Instance.AvailableVersion}})</span>{{end}}
     </div>
   </div>
+
+  <details style="margin-top:0.5rem;" {{if or .DevMode (gt .Instance.RollbackAttempts 0)}}open{{end}}>
+    <summary class="muted" style="cursor:pointer; font-size:0.82rem;">Technical Details</summary>
+    <div style="margin-top:0.35rem; font-size:0.85rem;">
+      <div class="stat-row"><span>Container Image</span><span class="mono">{{.Instance.Image}}</span></div>
+      <div class="stat-row"><span>Rollback Attempts</span><span>{{.Instance.RollbackAttempts}}</span></div>
+    </div>
+  </details>
+
+  {{if gt .PrimaryJoinPort 0}}
+  <div class="alert" style="margin-top:0.85rem; display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:0.75rem;">
+    <div>
+      <strong>Share With Friends</strong>
+      {{if .PrimaryJoinAddress}}
+      <div class="mono" style="margin-top:0.25rem; font-size:1.05rem;">{{.PrimaryJoinAddress}}</div>
+      {{else if .LANJoinAddress}}
+      <div style="margin-top:0.25rem;">
+        <span class="muted" style="font-size:0.85rem;">Home Network (LAN):</span>
+        <span class="mono" style="font-size:1.05rem;">{{.LANJoinAddress}}</span>
+        <div class="help" style="margin-top:0.2rem;">Works for players on your home Wi-Fi or Ethernet. For friends outside your home network, set up Playit.gg (no router config), Tailscale, or a DDNS domain on the <a href="/network">Network</a> page.</div>
+      </div>
+      {{else}}
+      <div style="margin-top:0.25rem;">
+        <span class="mono">Port {{.PrimaryJoinPort}}</span>
+        <div class="help" style="margin-top:0.2rem;">Set up Playit.gg (no router config), Tailscale, or a DDNS domain on the <a href="/network">Network</a> page so friends have a one-click join address.</div>
+      </div>
+      {{end}}
+    </div>
+    {{if .PrimaryJoinAddress}}
+    <button type="button" class="btn sm primary copy-btn" data-copy="{{.PrimaryJoinAddress}}">Copy Join Address</button>
+    {{else if .LANJoinAddress}}
+    <button type="button" class="btn sm primary copy-btn" data-copy="{{.LANJoinAddress}}">Copy LAN Address</button>
+    {{end}}
+  </div>
+  {{end}}
 
   {{if .Diagnosis}}
   <div class="alert bad" style="margin-top:0.85rem;">
@@ -28,46 +67,85 @@
   <div class="alert" style="margin-top:0.75rem;">{{.JoinNotes}}</div>
   {{end}}
 
+  {{if eq .Instance.Status "starting"}}
+  <div class="alert" style="margin-top:0.75rem;">
+    Server is starting up &mdash; on first launch, downloading game files can take 5&ndash;10 minutes. Watch live progress in Console Logs below.
+  </div>
+  {{end}}
+
   <div class="btn-row">
     <form class="inline" method="post" action="/instances/{{.Instance.ID}}/start"><button class="btn primary" type="submit">Start</button></form>
     <form class="inline" method="post" action="/instances/{{.Instance.ID}}/stop"><button class="btn" type="submit">Stop</button></form>
-    <form class="inline" method="post" action="/instances/{{.Instance.ID}}/stop"><input type="hidden" name="force" value="true"><button class="btn" type="submit">Force Stop</button></form>
+    <form class="inline" method="post" action="/instances/{{.Instance.ID}}/stop" data-confirm="Force stop this server immediately without graceful save?"><input type="hidden" name="force" value="true"><button class="btn" type="submit">Force Stop</button></form>
     <form class="inline" method="post" action="/instances/{{.Instance.ID}}/restart"><button class="btn" type="submit">Restart</button></form>
     <form class="inline" method="post" action="/instances/{{.Instance.ID}}/backup"><button class="btn" type="submit">Backup Now</button></form>
     <form class="inline" method="post" action="/instances/{{.Instance.ID}}/update"><button class="btn" type="submit">Update</button></form>
-    <form class="inline" method="post" action="/instances/{{.Instance.ID}}/delete"><button class="btn danger" type="submit">Delete</button></form>
+    <button class="btn danger" type="button" data-open-dialog="delete-instance-dialog">Delete</button>
   </div>
 </div>
+
+<dialog id="delete-instance-dialog" class="modal">
+  <form method="post" action="/instances/{{.Instance.ID}}/delete">
+    <h3 style="margin-top:0;">Delete {{.Instance.DisplayName}}?</h3>
+    <p class="muted">This removes the server container and registration from realmkeep. This action cannot be undone.</p>
+    <label style="display:flex; align-items:center; gap:0.5rem; margin:0.85rem 0; font-weight:500;">
+      <input type="checkbox" name="remove_files" value="true">
+      Also permanently delete world data &amp; files on disk
+    </label>
+    <div class="btn-row" style="justify-content:flex-end;">
+      <button type="button" class="btn" data-close-dialog="delete-instance-dialog">Cancel</button>
+      <button type="submit" class="btn danger">Delete Server</button>
+    </div>
+  </form>
+</dialog>
 
 <div class="grid">
   <div class="card">
     <h3>Status &amp; Ports</h3>
     <div class="stat-row"><span>Players</span><span>{{if .Players}}{{.Players.Online}}{{if gt .Players.Max 0}} / {{.Players.Max}}{{end}} ({{.Players.Source}}){{else}}—{{end}}</span></div>
-    <div class="stat-row"><span>RAM</span><span>{{if .Stats}}{{.Stats.MemoryUsageMB}} MB used / {{end}}{{.Instance.RAMReservationMB}} MB reserved (limit {{.Instance.RAMLimitMB}} MB)</span></div>
-    <div class="stat-row"><span>Data Dir</span><span class="mono">{{.Instance.DataDir}}</span></div>
-    <div class="stat-row"><span>Rollback Attempts</span><span>{{.Instance.RollbackAttempts}}</span></div>
+    <div class="stat-row"><span>RAM</span><span>{{if .Stats}}{{formatMB .Stats.MemoryUsageMB}} used / {{end}}{{formatMB .Instance.RAMReservationMB}} reserved (limit {{formatMB .Instance.RAMLimitMB}})</span></div>
+    <div class="stat-row">
+      <span>Data Dir</span>
+      <span style="display:inline-flex; align-items:center; gap:0.4rem; flex-wrap:wrap; justify-content:flex-end;">
+        <span class="mono">{{.Instance.DataDir}}</span>
+        <button type="button" class="btn sm copy-btn" data-copy="{{.Instance.DataDir}}" aria-label="Copy data directory">Copy</button>
+      </span>
+    </div>
     {{if .Ports}}
-    <table style="margin-top:0.75rem;">
-      <thead><tr><th>Purpose</th><th>Proto</th><th>Host</th><th>Container</th><th>Bind</th></tr></thead>
+    <table class="stack" style="margin-top:0.75rem;">
+      <thead><tr><th>Purpose</th><th>Proto</th><th>Host</th><th>Container</th><th>Bind</th><th></th></tr></thead>
       <tbody>
         {{range .Ports}}
         <tr>
-          <td>{{.Purpose}}</td>
-          <td class="mono">{{.Protocol}}</td>
-          <td class="mono">{{.HostPort}}</td>
-          <td class="mono">{{.ContainerPort}}</td>
-          <td class="mono">{{.BindAddr}}</td>
+          <td class="stack-title">{{.Purpose}}</td>
+          <td data-label="Proto" class="mono">{{.Protocol}}</td>
+          <td data-label="Host" class="mono">{{.HostPort}}</td>
+          <td data-label="Container" class="mono">{{.ContainerPort}}</td>
+          <td data-label="Bind" class="mono">{{.BindAddr}}</td>
+          <td data-label="Address">
+            {{if ne .BindAddr "127.0.0.1"}}
+            <button type="button" class="btn sm copy-btn" data-copy="{{if $.PublicHost}}{{$.PublicHost}}:{{.HostPort}}{{else}}:{{.HostPort}}{{end}}">Copy</button>
+            {{else}}
+            <span class="muted">Internal</span>
+            {{end}}
+          </td>
         </tr>
         {{end}}
       </tbody>
     </table>
+    <div class="alert" style="margin-top:0.75rem;">
+      <strong>How Friends Join:</strong>
+      <div class="help" style="margin-top:0.25rem;">
+        Share the <strong>Copy</strong> address above with your friends. If they are outside your home Wi-Fi, forward the public port(s) listed above on your router (or use Tailscale) and click <a href="/network">Network &amp; Reachability Test</a> to verify they can connect.
+      </div>
+    </div>
     {{end}}
   </div>
 
   {{if .ShowPlayerOverride}}
   <div class="card">
     <h3>Manual Player Count Override</h3>
-    <p class="muted">For log-tracked servers (e.g. Dragonwilds), manually override or reset the tracked online player count.</p>
+    <p class="muted">For log-tracked or manual servers, override or reset the tracked online player count.</p>
     <form method="post" action="/instances/{{.Instance.ID}}/players/override">
       <input type="hidden" name="action" value="set">
       <div class="field">
@@ -86,19 +164,32 @@
   {{end}}
 </div>
 
-<div class="card">
-  <h3>Live Console Logs</h3>
-  <pre class="logbox" data-sse-logs="/instances/{{.Instance.ID}}/logs">{{if .InitialLogs}}{{.InitialLogs}}{{else}}Waiting for logs...{{end}}</pre>
+<div class="card" data-log-viewer>
+  <div class="card-header" style="margin-bottom:0.5rem;">
+    <div style="display:flex; align-items:center; gap:0.5rem;">
+      <h3>Live Console Logs</h3>
+      <span class="badge" data-log-status>Disconnected</span>
+    </div>
+    <div class="log-toolbar">
+      <input type="text" data-log-filter placeholder="Filter logs…" aria-label="Filter logs" style="width:auto; min-width:140px; padding:0.25rem 0.5rem; font-size:0.82rem;">
+      <button type="button" class="btn sm" data-log-pause>Pause</button>
+      <button type="button" class="btn sm copy-btn" data-copy-target="instance-logbox">Copy</button>
+      <button type="button" class="btn sm" data-log-download="{{.Instance.Slug}}.log">Download .log</button>
+      <button type="button" class="btn sm" data-log-clear>Clear</button>
+    </div>
+  </div>
+  <pre id="instance-logbox" class="logbox" data-sse-logs="/instances/{{.Instance.ID}}/logs">{{if .InitialLogs}}{{.InitialLogs}}{{else}}Waiting for logs...{{end}}</pre>
 </div>
 
 <div class="grid">
   <div class="card">
     <h3>Smart Import Existing World</h3>
-    <p class="muted">Upload a <code>.zip</code>, <code>.tar.gz</code>, or <code>.tar.zst</code> world save. Automatically validates save files, sets UID/GID 1000, creates a checkpoint, and restarts safely.</p>
+    <p class="muted">Upload a <code>.zip</code>, <code>.tar.gz</code>, or <code>.tar.zst</code> world save. Automatically validates save files, fixes ownership permissions, creates a checkpoint, and restarts safely.</p>
     <form class="dropzone" method="post" action="/instances/{{.Instance.ID}}/import-world" enctype="multipart/form-data">
       <div class="field">
         <label for="world_file">World Save Archive</label>
         <input id="world_file" name="file" type="file" accept=".zip,.tar.gz,.tgz,.tar.zst" required>
+        <div class="dropzone-status muted"></div>
       </div>
       <button class="btn primary" type="submit">Import World</button>
     </form>
@@ -110,8 +201,9 @@
     <p class="muted">Uploads directly into <code>{{.ModDir}}</code> with a pre-mod checkpoint and bounded auto-rollback.</p>
     <form class="dropzone" method="post" action="/instances/{{.Instance.ID}}/mods" enctype="multipart/form-data">
       <div class="field">
-        <label for="mod_file">Mod File (.jar, .pak, .zip)</label>
+        <label for="mod_file">Mod / Plugin File</label>
         <input id="mod_file" name="file" type="file" required>
+        <div class="dropzone-status muted"></div>
       </div>
       <button class="btn primary" type="submit">Upload Mod</button>
     </form>
@@ -120,14 +212,92 @@
 </div>
 
 <div class="card">
-  <h3>Configuration (80/20 &amp; Advanced Raw Editor)</h3>
+  <h3>Settings &amp; Resources</h3>
+  <form method="post" action="/instances/{{.Instance.ID}}/resources">
+    <div class="grid">
+      <div class="field">
+        <label for="res_display_name">Display Name</label>
+        <input id="res_display_name" name="display_name" type="text" value="{{.Instance.DisplayName}}" required>
+      </div>
+      <div class="field" data-memory-control data-usable-ram-mb="{{.HostUsableRAMMB}}">
+        <label for="res_memory_value">Memory</label>
+        <div class="input-unit-group">
+          <input id="res_memory_value" name="memory_value" type="number" step="any" min="0.1" value="{{.MemoryValue}}" required>
+          <select id="res_memory_unit" name="memory_unit" aria-label="Memory unit">
+            <option value="GB" {{if eq .MemoryUnit "GB"}}selected{{end}}>GB</option>
+            <option value="MB" {{if eq .MemoryUnit "MB"}}selected{{end}}>MB</option>
+          </select>
+        </div>
+        <div class="preset-row">
+          <button type="button" class="preset-chip" data-mem-preset="2" data-mem-unit="GB">2 GB</button>
+          <button type="button" class="preset-chip" data-mem-preset="4" data-mem-unit="GB">4 GB</button>
+          <button type="button" class="preset-chip" data-mem-preset="8" data-mem-unit="GB">8 GB</button>
+          <button type="button" class="preset-chip" data-mem-preset="16" data-mem-unit="GB">16 GB</button>
+        </div>
+        {{if gt .HostUsableRAMMB 0}}
+        <span class="help">Usable host RAM: {{formatMB .HostUsableRAMMB}}</span>
+        {{end}}
+        <span class="help" data-mem-warning hidden style="color:var(--warn);"></span>
+      </div>
+      <div class="field">
+        <label for="res_idle_timeout_min">Idle Auto-Stop (minutes, 0 = disabled)</label>
+        <input id="res_idle_timeout_min" name="idle_timeout_min" type="number" min="0" value="{{.Instance.IdleTimeoutMin}}">
+      </div>
+      <div class="field" style="display:flex; align-items:center;">
+        <input type="hidden" name="auto_start_present" value="1">
+        <label style="display:flex; align-items:center; gap:0.5rem; margin:0;">
+          <input type="checkbox" name="auto_start" value="true" {{if .Instance.AutoStart}}checked{{end}}>
+          Auto-start on host boot
+        </label>
+      </div>
+    </div>
+
+    <details style="margin-bottom:0.85rem;">
+      <summary style="cursor:pointer; font-weight:600; margin-bottom:0.75rem;">Advanced Resource Overrides</summary>
+      <div class="grid">
+        <div class="field">
+          <label for="res_ram_reservation_value">RAM Reservation Override</label>
+          <div class="input-unit-group">
+            <input id="res_ram_reservation_value" name="ram_reservation_value" type="number" step="any" min="0.1" placeholder="{{.RAMResValue}}">
+            <select id="res_ram_reservation_unit" name="ram_reservation_unit" aria-label="RAM reservation unit">
+              <option value="GB" {{if eq .RAMResUnit "GB"}}selected{{end}}>GB</option>
+              <option value="MB" {{if eq .RAMResUnit "MB"}}selected{{end}}>MB</option>
+            </select>
+          </div>
+          <span class="help">Current: {{formatMB .Instance.RAMReservationMB}}. Leave blank to match Memory above.</span>
+        </div>
+        <div class="field">
+          <label for="res_ram_limit_value">RAM Limit Override</label>
+          <div class="input-unit-group">
+            <input id="res_ram_limit_value" name="ram_limit_value" type="number" step="any" min="0.1" placeholder="{{.RAMLimValue}}">
+            <select id="res_ram_limit_unit" name="ram_limit_unit" aria-label="RAM limit unit">
+              <option value="GB" {{if eq .RAMLimUnit "GB"}}selected{{end}}>GB</option>
+              <option value="MB" {{if eq .RAMLimUnit "MB"}}selected{{end}}>MB</option>
+            </select>
+          </div>
+          <span class="help">Current: {{formatMB .Instance.RAMLimitMB}}. Leave blank to match Memory above.</span>
+        </div>
+        <div class="field">
+          <label for="res_cpu_limit">CPU Limit (cores)</label>
+          <input id="res_cpu_limit" name="cpu_limit" type="number" step="any" min="0" value="{{.Instance.CPULimit}}">
+          <span class="help">Maximum CPU cores allocated (0 = unlimited).</span>
+        </div>
+      </div>
+    </details>
+
+    <button class="btn primary" type="submit">Save Settings &amp; Resources</button>
+  </form>
+</div>
+
+<div class="card">
+  <h3>Configuration</h3>
   <form method="post" action="/instances/{{.Instance.ID}}/config">
     <input type="hidden" name="mode" value="form">
     {{range .ConfigFields}}
     <div class="field">
-      <label for="cfg_{{.Key}}">{{.Label}} <span class="muted mono">({{.Key}})</span></label>
+      <label for="cfg_{{.Key}}">{{.Label}}{{if .Required}} *{{end}} <span class="muted mono">({{.Key}})</span></label>
       {{if eq .Type "enum"}}
-      <select id="cfg_{{.Key}}" name="cfg_{{.Key}}">
+      <select id="cfg_{{.Key}}" name="cfg_{{.Key}}" {{if .Required}}required{{end}}>
         {{$cur := .Value}}
         {{range .Options}}
         <option value="{{.}}" {{if eq . $cur}}selected{{end}}>{{.}}</option>
@@ -138,25 +308,30 @@
         <option value="true" {{if or (eq .Value "true") (eq .Value "TRUE")}}selected{{end}}>true</option>
         <option value="false" {{if or (eq .Value "false") (eq .Value "FALSE")}}selected{{end}}>false</option>
       </select>
+      {{else if eq .Type "int"}}
+      <input id="cfg_{{.Key}}" name="cfg_{{.Key}}" type="number" value="{{.Value}}" {{if .Required}}required{{end}}>
       {{else}}
-      <input id="cfg_{{.Key}}" name="cfg_{{.Key}}" type="{{if eq .Type "password"}}password{{else}}text{{end}}" value="{{.Value}}">
+      <input id="cfg_{{.Key}}" name="cfg_{{.Key}}" type="{{if eq .Type "password"}}password{{else}}text{{end}}" value="{{.Value}}" {{if .Required}}required{{end}}>
       {{end}}
+      {{if .Help}}<span class="help">{{.Help}}</span>{{end}}
     </div>
     {{end}}
     <button class="btn primary" type="submit">Save Config &amp; Restart</button>
   </form>
 
   <details style="margin-top:1rem;">
-    <summary style="cursor:pointer; font-weight:600;">Advanced Raw Key=Value / INI / Env Editor</summary>
+    <summary style="cursor:pointer; font-weight:600;">Advanced Raw Key=Value / Env Editor</summary>
     <form method="post" action="/instances/{{.Instance.ID}}/config" style="margin-top:0.75rem;">
       <input type="hidden" name="mode" value="raw">
       <div class="field">
-        <label for="raw_config">Config Key=Value Pairs</label>
+        <label for="raw_config">Config <code>key=value</code> Overrides</label>
         <textarea id="raw_config" name="raw_config" rows="8" class="mono">{{.RawConfig}}</textarea>
+        <div class="help">One <code>key=value</code> pair per line. Leaving this field empty preserves existing config keys.</div>
       </div>
       <div class="field">
-        <label for="raw_env">Extra Env Key=Value Pairs</label>
+        <label for="raw_env">Extra Env <code>key=value</code> Overrides</label>
         <textarea id="raw_env" name="raw_env" rows="5" class="mono">{{.RawEnv}}</textarea>
+        <div class="help">One <code>key=value</code> pair per line. Leaving this field empty preserves existing env keys.</div>
       </div>
       <button class="btn primary" type="submit">Apply Raw Config &amp; Restart</button>
     </form>

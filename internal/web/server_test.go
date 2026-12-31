@@ -25,9 +25,11 @@ import (
 	"github.com/Ehan1213/realmkeep/internal/catalog"
 	"github.com/Ehan1213/realmkeep/internal/config"
 	"github.com/Ehan1213/realmkeep/internal/core"
+	"github.com/Ehan1213/realmkeep/internal/mcp"
 	"github.com/Ehan1213/realmkeep/internal/profile"
 	"github.com/Ehan1213/realmkeep/internal/store"
 	"github.com/Ehan1213/realmkeep/internal/trace"
+	"github.com/Ehan1213/realmkeep/internal/tunnel"
 	"github.com/Ehan1213/realmkeep/internal/web"
 	"golang.org/x/crypto/bcrypt"
 )
@@ -480,6 +482,20 @@ func TestSetupGateAndWizard(t *testing.T) {
 		t.Fatalf("expected 403 for /api/status before setup, got %d", rec.Code)
 	}
 
+	// 1b. Empty confirm_password is rejected.
+	badConfirm := url.Values{
+		"step":             {"1"},
+		"password":         {"supersecret123"},
+		"confirm_password": {""},
+	}
+	reqBadConfirm := httptest.NewRequest(http.MethodPost, "/setup", strings.NewReader(badConfirm.Encode()))
+	reqBadConfirm.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	recBadConfirm := httptest.NewRecorder()
+	h.srv.Handler().ServeHTTP(recBadConfirm, reqBadConfirm)
+	if recBadConfirm.Code != http.StatusBadRequest || !strings.Contains(recBadConfirm.Body.String(), "Passwords do not match") {
+		t.Fatalf("expected 400 when confirm_password is empty, got %d", recBadConfirm.Code)
+	}
+
 	// 2. Step 1: create admin password (and receive signed session cookie).
 	form1 := url.Values{
 		"step":             {"1"},
@@ -663,8 +679,9 @@ func TestLoginAndCookieSecurity(t *testing.T) {
 		t.Fatalf("unexpected cookie flags: HttpOnly=%v SameSite=%v", httpCookie.HttpOnly, httpCookie.SameSite)
 	}
 
-	// X-Forwarded-Proto: https -> Secure=true.
+	// X-Forwarded-Proto: https from trusted loopback proxy -> Secure=true.
 	xfpReq := httptest.NewRequest(http.MethodPost, "/login", strings.NewReader(goodForm.Encode()))
+	xfpReq.RemoteAddr = "127.0.0.1:12345"
 	xfpReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	xfpReq.Header.Set("X-Forwarded-Proto", "https")
 	xfpRec := httptest.NewRecorder()
@@ -676,7 +693,24 @@ func TestLoginAndCookieSecurity(t *testing.T) {
 		}
 	}
 	if xfpCookie == nil || !xfpCookie.Secure {
-		t.Fatalf("expected Secure=true with X-Forwarded-Proto: https, got %+v", xfpCookie)
+		t.Fatalf("expected Secure=true with X-Forwarded-Proto: https from loopback, got %+v", xfpCookie)
+	}
+
+	// X-Forwarded-Proto: https from non-loopback RemoteAddr -> Secure=false.
+	spoofReq := httptest.NewRequest(http.MethodPost, "/login", strings.NewReader(goodForm.Encode()))
+	spoofReq.RemoteAddr = "198.51.100.10:54321"
+	spoofReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	spoofReq.Header.Set("X-Forwarded-Proto", "https")
+	spoofRec := httptest.NewRecorder()
+	h.srv.Handler().ServeHTTP(spoofRec, spoofReq)
+	var spoofCookie *http.Cookie
+	for _, c := range spoofRec.Result().Cookies() {
+		if c.Name == "realmkeep_session" {
+			spoofCookie = c
+		}
+	}
+	if spoofCookie == nil || spoofCookie.Secure {
+		t.Fatalf("expected Secure=false when X-Forwarded-Proto comes from non-loopback, got %+v", spoofCookie)
 	}
 
 	// TLS != nil -> Secure=true.
@@ -770,6 +804,66 @@ func TestDashboardAndSSEEvents(t *testing.T) {
 	if !strings.Contains(dataLine, "mc-surv") {
 		t.Fatalf("expected SSE payload containing mc-surv, got %q", dataLine)
 	}
+	for _, want := range []string{`"usable_ram_mb":`, `"data_disk_summary":`, `"ram_usage_mb":512`, `"update_available":true`} {
+		if !strings.Contains(dataLine, want) {
+			t.Fatalf("expected SSE payload containing %s, got %q", want, dataLine)
+		}
+	}
+}
+
+func TestCSRFProtection(t *testing.T) {
+	h := newTestHarness(t)
+	cookie := h.seedCompletedSetup("pw123456")
+
+	// Cross-origin Origin header -> 403.
+	form := url.Values{"enabled": {"true"}}
+	reqBadOrigin := httptest.NewRequest(http.MethodPost, "/traces/verbose", strings.NewReader(form.Encode()))
+	reqBadOrigin.Host = "panel.local:8080"
+	reqBadOrigin.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	reqBadOrigin.Header.Set("Origin", "https://evil.example")
+	reqBadOrigin.AddCookie(cookie)
+	recBadOrigin := httptest.NewRecorder()
+	h.srv.Handler().ServeHTTP(recBadOrigin, reqBadOrigin)
+	if recBadOrigin.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for cross-origin POST, got %d", recBadOrigin.Code)
+	}
+
+	// Cross-site Sec-Fetch-Site header -> 403.
+	reqCrossSite := httptest.NewRequest(http.MethodPost, "/traces/verbose", strings.NewReader(form.Encode()))
+	reqCrossSite.Host = "panel.local:8080"
+	reqCrossSite.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	reqCrossSite.Header.Set("Sec-Fetch-Site", "cross-site")
+	reqCrossSite.AddCookie(cookie)
+	recCrossSite := httptest.NewRecorder()
+	h.srv.Handler().ServeHTTP(recCrossSite, reqCrossSite)
+	if recCrossSite.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for cross-site POST, got %d", recCrossSite.Code)
+	}
+
+	// Same-origin POST succeeds.
+	reqSameOrigin := httptest.NewRequest(http.MethodPost, "/traces/verbose", strings.NewReader(form.Encode()))
+	reqSameOrigin.Host = "panel.local:8080"
+	reqSameOrigin.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	reqSameOrigin.Header.Set("Origin", "http://panel.local:8080")
+	reqSameOrigin.Header.Set("Sec-Fetch-Site", "same-origin")
+	reqSameOrigin.AddCookie(cookie)
+	recSameOrigin := httptest.NewRecorder()
+	h.srv.Handler().ServeHTTP(recSameOrigin, reqSameOrigin)
+	if recSameOrigin.Code != http.StatusSeeOther {
+		t.Fatalf("expected 303 for same-origin POST, got %d", recSameOrigin.Code)
+	}
+
+	// Cross-origin GET is allowed.
+	reqGet := httptest.NewRequest(http.MethodGet, "/", nil)
+	reqGet.Host = "panel.local:8080"
+	reqGet.Header.Set("Origin", "https://evil.example")
+	reqGet.Header.Set("Sec-Fetch-Site", "cross-site")
+	reqGet.AddCookie(cookie)
+	recGet := httptest.NewRecorder()
+	h.srv.Handler().ServeHTTP(recGet, reqGet)
+	if recGet.Code != http.StatusOK {
+		t.Fatalf("expected 200 for cross-origin GET, got %d", recGet.Code)
+	}
 }
 
 func TestInstanceDeployConfigWorldModAndPlayerOverride(t *testing.T) {
@@ -827,6 +921,25 @@ func TestInstanceDeployConfigWorldModAndPlayerOverride(t *testing.T) {
 	updated, _ := h.store.GetInstance(context.Background(), inst.ID)
 	if !strings.Contains(updated.ConfigJSON, "Updated MOTD") {
 		t.Fatalf("expected Updated MOTD in ConfigJSON, got %s", updated.ConfigJSON)
+	}
+
+	// Empty raw_config preserves existing config keys unless clear_config is explicitly set.
+	emptyRawForm := url.Values{
+		"mode":       {"raw"},
+		"raw_config": {"   \n"},
+		"raw_env":    {""},
+	}
+	reqEmptyCfg := httptest.NewRequest(http.MethodPost, "/instances/"+inst.ID+"/config", strings.NewReader(emptyRawForm.Encode()))
+	reqEmptyCfg.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	reqEmptyCfg.AddCookie(cookie)
+	recEmptyCfg := httptest.NewRecorder()
+	h.srv.Handler().ServeHTTP(recEmptyCfg, reqEmptyCfg)
+	if recEmptyCfg.Code != http.StatusSeeOther {
+		t.Fatalf("expected 303 on empty raw config submit, got %d (%s)", recEmptyCfg.Code, recEmptyCfg.Body.String())
+	}
+	afterEmpty, _ := h.store.GetInstance(context.Background(), inst.ID)
+	if !strings.Contains(afterEmpty.ConfigJSON, "Updated MOTD") || !strings.Contains(afterEmpty.EnvJSON, "EXTRA_FLAG") {
+		t.Fatalf("expected existing config/env preserved on empty raw submit, cfg=%s env=%s", afterEmpty.ConfigJSON, afterEmpty.EnvJSON)
 	}
 
 	// SSE Logs endpoint.
@@ -1548,6 +1661,530 @@ func TestTracesHTMLJSONSSEVerboseAndClear(t *testing.T) {
 	}
 }
 
+func TestDeployMemoryUnitsAndLegacyCompat(t *testing.T) {
+	h := newTestHarness(t)
+	cookie := h.seedCompletedSetup("pw123456")
+
+	// 1. memory_value=4 + memory_unit=GB -> 4096 MB reserved & limit.
+	formGB := url.Values{
+		"game_id":      {"dummy"},
+		"slug":         {"unit-gb"},
+		"display_name": {"Unit GB"},
+		"memory_value": {"4"},
+		"memory_unit":  {"GB"},
+	}
+	reqGB := httptest.NewRequest(http.MethodPost, "/instances", strings.NewReader(formGB.Encode()))
+	reqGB.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	reqGB.AddCookie(cookie)
+	recGB := httptest.NewRecorder()
+	h.srv.Handler().ServeHTTP(recGB, reqGB)
+	if recGB.Code != http.StatusSeeOther {
+		t.Fatalf("expected 303 deploying with GB memory, got %d body=%s", recGB.Code, recGB.Body.String())
+	}
+	instGB, err := h.store.GetInstanceBySlug(context.Background(), "local", "unit-gb")
+	if err != nil {
+		t.Fatalf("GetInstanceBySlug unit-gb: %v", err)
+	}
+	if instGB.RAMReservationMB != 4096 || instGB.RAMLimitMB != 4096 {
+		t.Fatalf("expected 4096/4096 MB, got %d/%d", instGB.RAMReservationMB, instGB.RAMLimitMB)
+	}
+
+	// 2. memory_value=512 + memory_unit=MB -> 512 MB reserved & limit.
+	formMB := url.Values{
+		"game_id":      {"dummy"},
+		"slug":         {"unit-mb"},
+		"display_name": {"Unit MB"},
+		"memory_value": {"512"},
+		"memory_unit":  {"MB"},
+		"port_rest":    {"8213"},
+	}
+	reqMB := httptest.NewRequest(http.MethodPost, "/instances", strings.NewReader(formMB.Encode()))
+	reqMB.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	reqMB.AddCookie(cookie)
+	recMB := httptest.NewRecorder()
+	h.srv.Handler().ServeHTTP(recMB, reqMB)
+	if recMB.Code != http.StatusSeeOther {
+		t.Fatalf("expected 303 deploying with MB memory, got %d body=%s", recMB.Code, recMB.Body.String())
+	}
+	instMB, err := h.store.GetInstanceBySlug(context.Background(), "local", "unit-mb")
+	if err != nil {
+		t.Fatalf("GetInstanceBySlug unit-mb: %v", err)
+	}
+	if instMB.RAMReservationMB != 512 || instMB.RAMLimitMB != 512 {
+		t.Fatalf("expected 512/512 MB, got %d/%d", instMB.RAMReservationMB, instMB.RAMLimitMB)
+	}
+
+	// 3. Advanced split override on top of memory_value/memory_unit.
+	formSplit := url.Values{
+		"game_id":               {"dummy"},
+		"slug":                  {"unit-split"},
+		"display_name":          {"Unit Split"},
+		"memory_value":          {"4"},
+		"memory_unit":           {"GB"},
+		"ram_reservation_value": {"2"},
+		"ram_reservation_unit":  {"GB"},
+		"port_rest":             {"8214"},
+	}
+	reqSplit := httptest.NewRequest(http.MethodPost, "/instances", strings.NewReader(formSplit.Encode()))
+	reqSplit.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	reqSplit.AddCookie(cookie)
+	recSplit := httptest.NewRecorder()
+	h.srv.Handler().ServeHTTP(recSplit, reqSplit)
+	if recSplit.Code != http.StatusSeeOther {
+		t.Fatalf("expected 303 deploying with split override, got %d body=%s", recSplit.Code, recSplit.Body.String())
+	}
+	instSplit, err := h.store.GetInstanceBySlug(context.Background(), "local", "unit-split")
+	if err != nil {
+		t.Fatalf("GetInstanceBySlug unit-split: %v", err)
+	}
+	if instSplit.RAMReservationMB != 2048 || instSplit.RAMLimitMB != 4096 {
+		t.Fatalf("expected 2048/4096 MB, got %d/%d", instSplit.RAMReservationMB, instSplit.RAMLimitMB)
+	}
+
+	// 4. Legacy direct ram_reservation_mb & ram_limit_mb compatibility.
+	formLegacy := url.Values{
+		"game_id":            {"dummy"},
+		"slug":               {"unit-legacy"},
+		"display_name":       {"Unit Legacy"},
+		"ram_reservation_mb": {"1024"},
+		"ram_limit_mb":       {"2048"},
+		"port_rest":          {"8215"},
+	}
+	reqLegacy := httptest.NewRequest(http.MethodPost, "/instances", strings.NewReader(formLegacy.Encode()))
+	reqLegacy.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	reqLegacy.AddCookie(cookie)
+	recLegacy := httptest.NewRecorder()
+	h.srv.Handler().ServeHTTP(recLegacy, reqLegacy)
+	if recLegacy.Code != http.StatusSeeOther {
+		t.Fatalf("expected 303 deploying with legacy MB fields, got %d body=%s", recLegacy.Code, recLegacy.Body.String())
+	}
+	instLegacy, err := h.store.GetInstanceBySlug(context.Background(), "local", "unit-legacy")
+	if err != nil {
+		t.Fatalf("GetInstanceBySlug unit-legacy: %v", err)
+	}
+	if instLegacy.RAMReservationMB != 1024 || instLegacy.RAMLimitMB != 2048 {
+		t.Fatalf("expected 1024/2048 MB, got %d/%d", instLegacy.RAMReservationMB, instLegacy.RAMLimitMB)
+	}
+}
+
+func TestUpdateInstanceResources(t *testing.T) {
+	h := newTestHarness(t)
+	cookie := h.seedCompletedSetup("pw123456")
+
+	inst, _, err := h.svc.DeployInstance(context.Background(), core.Actor{Type: core.ActorCLI, ID: "test"}, core.DeployInstanceRequest{
+		HostID:           "local",
+		Slug:             "res-test",
+		GameID:           "dummy",
+		DisplayName:      "Initial Name",
+		RAMReservationMB: 1024,
+		RAMLimitMB:       2048,
+	})
+	if err != nil {
+		t.Fatalf("DeployInstance: %v", err)
+	}
+
+	form := url.Values{
+		"display_name":       {"Updated Name"},
+		"memory_value":       {"6"},
+		"memory_unit":        {"GB"},
+		"cpu_limit":          {"3.5"},
+		"idle_timeout_min":   {"30"},
+		"auto_start_present": {"1"},
+		"auto_start":         {"true"},
+	}
+	req := httptest.NewRequest(http.MethodPost, "/instances/"+inst.ID+"/resources", strings.NewReader(form.Encode()))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.AddCookie(cookie)
+	rec := httptest.NewRecorder()
+	h.srv.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusSeeOther {
+		t.Fatalf("expected 303 on POST /instances/%s/resources, got %d body=%s", inst.ID, rec.Code, rec.Body.String())
+	}
+
+	updated, err := h.store.GetInstance(context.Background(), inst.ID)
+	if err != nil {
+		t.Fatalf("GetInstance: %v", err)
+	}
+	if updated.DisplayName != "Updated Name" {
+		t.Fatalf("expected DisplayName='Updated Name', got %q", updated.DisplayName)
+	}
+	if updated.RAMReservationMB != 6144 || updated.RAMLimitMB != 6144 {
+		t.Fatalf("expected 6144/6144 MB, got %d/%d", updated.RAMReservationMB, updated.RAMLimitMB)
+	}
+	if updated.CPULimit != 3.5 {
+		t.Fatalf("expected CPULimit=3.5, got %v", updated.CPULimit)
+	}
+	if updated.IdleTimeoutMin != 30 {
+		t.Fatalf("expected IdleTimeoutMin=30, got %d", updated.IdleTimeoutMin)
+	}
+	if !updated.AutoStart {
+		t.Fatal("expected AutoStart=true")
+	}
+
+	// Unchecking auto_start with auto_start_present=1 clears AutoStart.
+	formUncheck := url.Values{
+		"auto_start_present": {"1"},
+	}
+	req2 := httptest.NewRequest(http.MethodPost, "/instances/"+inst.ID+"/resources", strings.NewReader(formUncheck.Encode()))
+	req2.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req2.AddCookie(cookie)
+	rec2 := httptest.NewRecorder()
+	h.srv.Handler().ServeHTTP(rec2, req2)
+	if rec2.Code != http.StatusSeeOther {
+		t.Fatalf("expected 303 unchecking auto_start, got %d", rec2.Code)
+	}
+	updated2, err := h.store.GetInstance(context.Background(), inst.ID)
+	if err != nil {
+		t.Fatalf("GetInstance: %v", err)
+	}
+	if updated2.AutoStart {
+		t.Fatal("expected AutoStart=false after unchecking")
+	}
+}
+
+func TestDevModeHidesDummyGame(t *testing.T) {
+	h := newTestHarness(t)
+	cookie := h.seedCompletedSetup("pw123456")
+
+	// Default DevMode=false hides dummy from catalog buttons on /instances/new.
+	req := httptest.NewRequest(http.MethodGet, "/instances/new", nil)
+	req.AddCookie(cookie)
+	rec := httptest.NewRecorder()
+	h.srv.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 on GET /instances/new, got %d", rec.Code)
+	}
+	if strings.Contains(rec.Body.String(), `href="/instances/new?game=dummy"`) {
+		t.Fatal("expected dummy game hidden when DevMode=false")
+	}
+
+	// Explicitly requesting ?game=dummy still works.
+	reqExplicit := httptest.NewRequest(http.MethodGet, "/instances/new?game=dummy", nil)
+	reqExplicit.AddCookie(cookie)
+	recExplicit := httptest.NewRecorder()
+	h.srv.Handler().ServeHTTP(recExplicit, reqExplicit)
+	if recExplicit.Code != http.StatusOK {
+		t.Fatalf("expected 200 on GET /instances/new?game=dummy, got %d", recExplicit.Code)
+	}
+	if !strings.Contains(recExplicit.Body.String(), `name="game_id" value="dummy"`) {
+		t.Fatal("expected explicit ?game=dummy to render dummy deploy form")
+	}
+
+	// With DevMode=true, dummy is visible in catalog buttons.
+	cat, err := catalog.NewRegistry()
+	if err != nil {
+		t.Fatal(err)
+	}
+	devSrv := web.NewServerWithDeps("127.0.0.1:0", "v1.0.0-dev", h.svc, web.WebDeps{
+		HostID:  "local",
+		DevMode: true,
+		Catalog: cat,
+	})
+	reqDev := httptest.NewRequest(http.MethodGet, "/instances/new", nil)
+	reqDev.AddCookie(cookie)
+	recDev := httptest.NewRecorder()
+	devSrv.Handler().ServeHTTP(recDev, reqDev)
+	if recDev.Code != http.StatusOK {
+		t.Fatalf("expected 200 on GET /instances/new with DevMode=true, got %d", recDev.Code)
+	}
+	if !strings.Contains(recDev.Body.String(), `href="/instances/new?game=dummy"`) {
+		t.Fatal("expected dummy game visible when DevMode=true")
+	}
+}
+
+func TestBackupsHumanReadableSize(t *testing.T) {
+	h := newTestHarness(t)
+	cookie := h.seedCompletedSetup("pw123456")
+
+	inst, _, err := h.svc.DeployInstance(context.Background(), core.Actor{Type: core.ActorCLI, ID: "test"}, core.DeployInstanceRequest{
+		HostID:      "local",
+		Slug:        "bkp-size",
+		GameID:      "dummy",
+		DisplayName: "Backup Size Test",
+	})
+	if err != nil {
+		t.Fatalf("DeployInstance: %v", err)
+	}
+
+	b := &core.Backup{
+		ID:          "bkp-human-1",
+		HostID:      "local",
+		InstanceID:  inst.ID,
+		Kind:        core.BackupKindManual,
+		Tag:         "manual",
+		ArchivePath: filepath.Join(h.tmpDir, "backups", "fake.tar.zst"),
+		SizeBytes:   5 * 1024 * 1024 / 2, // 2.5 MB
+		Status:      "completed",
+		CreatedAt:   time.Now().UTC(),
+	}
+	if err := h.store.CreateBackup(context.Background(), b); err != nil {
+		t.Fatalf("CreateBackup: %v", err)
+	}
+
+	req := httptest.NewRequest(http.MethodGet, "/backups", nil)
+	req.AddCookie(cookie)
+	rec := httptest.NewRecorder()
+	h.srv.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 on GET /backups, got %d", rec.Code)
+	}
+	if !strings.Contains(rec.Body.String(), "2.5 MB") {
+		t.Fatalf("expected human-readable size '2.5 MB' in /backups page, got:\n%s", rec.Body.String())
+	}
+}
+
+type fakePlayitController struct {
+	mu         sync.Mutex
+	status     tunnel.PlayitStatus
+	startCalls int
+	stopCalls  int
+}
+
+func (f *fakePlayitController) Start(_ context.Context) (tunnel.PlayitStatus, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.startCalls++
+	f.status = tunnel.PlayitStatus{
+		Running:  true,
+		ClaimURL: "https://playit.gg/claim/test-claim-abc",
+	}
+	return f.status, nil
+}
+
+func (f *fakePlayitController) Stop(_ context.Context) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.stopCalls++
+	f.status = tunnel.PlayitStatus{Running: false}
+	return nil
+}
+
+func (f *fakePlayitController) Status(_ context.Context) tunnel.PlayitStatus {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.status
+}
+
+func TestNoobV1FeaturesWebUI(t *testing.T) {
+	h := newTestHarness(t)
+	playit := &fakePlayitController{}
+	srv := web.NewServerWithDeps("127.0.0.1:0", "v1.0.0-test", h.svc, web.WebDeps{
+		HostID:  "local",
+		DevMode: false,
+		Doctor:  h.doctor,
+		Playit:  playit,
+	})
+	h.srv = srv
+	cookie := h.seedCompletedSetup("pw123456")
+
+	// 1. Dashboard empty state shows "Launch Your First Game Server" cards (and hides dummy when DevMode=false).
+	reqDash := httptest.NewRequest(http.MethodGet, "/", nil)
+	reqDash.AddCookie(cookie)
+	recDash := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(recDash, reqDash)
+	if recDash.Code != http.StatusOK {
+		t.Fatalf("GET / expected 200, got %d", recDash.Code)
+	}
+	dashBody := recDash.Body.String()
+	for _, want := range []string{"Launch Your First Game Server", "/instances/new?game=minecraft", "/instances/new?game=palworld", "/instances/new?game=dragonwilds", "/instances/new?game=custom"} {
+		if !strings.Contains(dashBody, want) {
+			t.Fatalf("empty dashboard missing %q", want)
+		}
+	}
+	if strings.Contains(dashBody, "/instances/new?game=dummy") {
+		t.Fatal("empty dashboard should hide dummy game when DevMode=false")
+	}
+
+	// 2. /instances/new defaults auto_start and start_after_deploy to checked.
+	reqNew := httptest.NewRequest(http.MethodGet, "/instances/new?game=minecraft", nil)
+	reqNew.AddCookie(cookie)
+	recNew := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(recNew, reqNew)
+	if recNew.Code != http.StatusOK {
+		t.Fatalf("GET /instances/new expected 200, got %d", recNew.Code)
+	}
+	newBody := recNew.Body.String()
+	if !strings.Contains(newBody, `name="auto_start" value="true" checked`) || !strings.Contains(newBody, `name="start_after_deploy" value="true" checked`) {
+		t.Fatalf("expected auto_start and start_after_deploy checked by default in /instances/new")
+	}
+
+	// 3. Playit.gg disclaimer + enable/disable flow on /network.
+	reqNet := httptest.NewRequest(http.MethodGet, "/network", nil)
+	reqNet.AddCookie(cookie)
+	recNet := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(recNet, reqNet)
+	if !strings.Contains(recNet.Body.String(), "independent third-party service outside Realmkeep") {
+		t.Fatal("expected Playit.gg third-party disclaimer on /network")
+	}
+
+	enableForm := url.Values{"action": {"enable"}}
+	reqPlayitOn := httptest.NewRequest(http.MethodPost, "/network/playit", strings.NewReader(enableForm.Encode()))
+	reqPlayitOn.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	reqPlayitOn.AddCookie(cookie)
+	recPlayitOn := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(recPlayitOn, reqPlayitOn)
+	if recPlayitOn.Code != http.StatusSeeOther || playit.startCalls != 1 {
+		t.Fatalf("expected 303 and startCalls=1, got code=%d calls=%d", recPlayitOn.Code, playit.startCalls)
+	}
+
+	recNetAfter := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(recNetAfter, reqNet)
+	if !strings.Contains(recNetAfter.Body.String(), "https://playit.gg/claim/test-claim-abc") {
+		t.Fatal("expected Playit.gg claim URL rendered on /network after enable")
+	}
+
+	disableForm := url.Values{"action": {"disable"}}
+	reqPlayitOff := httptest.NewRequest(http.MethodPost, "/network/playit", strings.NewReader(disableForm.Encode()))
+	reqPlayitOff.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	reqPlayitOff.AddCookie(cookie)
+	recPlayitOff := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(recPlayitOff, reqPlayitOff)
+	if recPlayitOff.Code != http.StatusSeeOther || playit.stopCalls != 1 {
+		t.Fatalf("expected 303 and stopCalls=1, got code=%d calls=%d", recPlayitOff.Code, playit.stopCalls)
+	}
+
+	// 4. Tailscale Auth Key saved encrypted and passed to Ansible ExtraVars.
+	tsForm := url.Values{
+		"step":               {"3"},
+		"tailscale_enabled":  {"true"},
+		"tailscale_auth_key": {"tskey-auth-secret-999"},
+	}
+	reqTS := httptest.NewRequest(http.MethodPost, "/setup", strings.NewReader(tsForm.Encode()))
+	reqTS.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	reqTS.AddCookie(cookie)
+	recTS := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(recTS, reqTS)
+	if recTS.Code != http.StatusSeeOther {
+		t.Fatalf("POST /setup step=3 expected 303, got %d", recTS.Code)
+	}
+	stKey, err := h.svc.GetSetting(context.Background(), "network.tailscale_auth_key")
+	if err != nil || stKey == nil || stKey.Value != "tskey-auth-secret-999" || !stKey.Encrypted {
+		t.Fatalf("expected encrypted network.tailscale_auth_key, got %+v err=%v", stKey, err)
+	}
+
+	reqProv := httptest.NewRequest(http.MethodPost, "/network/provision", nil)
+	reqProv.Header.Set("Accept", "application/json")
+	reqProv.AddCookie(cookie)
+	recProv := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(recProv, reqProv)
+	if recProv.Code != http.StatusOK {
+		t.Fatalf("POST /network/provision expected 200, got %d", recProv.Code)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if h.ansible.runCount() > 0 {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if lastReq := h.ansible.lastRequest(); lastReq.ExtraVars["realmkeep_tailscale_auth_key"] != "tskey-auth-secret-999" {
+		t.Fatalf("expected realmkeep_tailscale_auth_key in Ansible ExtraVars, got %+v", lastReq.ExtraVars)
+	}
+
+	// 5. Settings page shows Discord setup guide + Automated Daily Backups controls and saves schedule.
+	reqSet := httptest.NewRequest(http.MethodGet, "/settings", nil)
+	reqSet.AddCookie(cookie)
+	recSet := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(recSet, reqSet)
+	if recSet.Code != http.StatusOK {
+		t.Fatalf("GET /settings expected 200, got %d", recSet.Code)
+	}
+	setBody := recSet.Body.String()
+	if !strings.Contains(setBody, "How to create your Discord Bot") || !strings.Contains(setBody, "Automated Daily Backups") {
+		t.Fatal("expected Discord setup guide and Automated Daily Backups controls on /settings")
+	}
+
+	saveForm := url.Values{
+		"backup_retention_count":  {"7"},
+		"backup_schedule_enabled": {"true"},
+		"backup_schedule_hour":    {"2"},
+	}
+	reqSave := httptest.NewRequest(http.MethodPost, "/settings", strings.NewReader(saveForm.Encode()))
+	reqSave.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	reqSave.AddCookie(cookie)
+	recSave := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(recSave, reqSave)
+	if recSave.Code != http.StatusSeeOther {
+		t.Fatalf("POST /settings expected 303, got %d (%s)", recSave.Code, recSave.Body.String())
+	}
+	if stH, err := h.svc.GetSetting(context.Background(), "backup.schedule_hour"); err != nil || stH == nil || stH.Value != "2" {
+		t.Fatalf("expected backup.schedule_hour=2, got %+v err=%v", stH, err)
+	}
+}
+
+func TestLoginForgotHintAndInstanceJoinBox(t *testing.T) {
+	h := newTestHarness(t)
+	cookie := h.seedCompletedSetup("pw123456")
+	ctx := context.Background()
+
+	// 1. GET /login includes the collapsible forgot-password CLI hint.
+	recLogin := httptest.NewRecorder()
+	h.srv.Handler().ServeHTTP(recLogin, httptest.NewRequest(http.MethodGet, "/login", nil))
+	if recLogin.Code != http.StatusOK {
+		t.Fatalf("GET /login expected 200, got %d", recLogin.Code)
+	}
+	if !strings.Contains(recLogin.Body.String(), "sudo realmkeep reset-password") {
+		t.Fatal("GET /login missing sudo realmkeep reset-password hint")
+	}
+
+	// 2. Deploy an instance and verify fallback Share With Friends box before DDNS is configured.
+	inst, _, err := h.svc.DeployInstance(ctx, core.Actor{Type: core.ActorCLI, ID: "test"}, core.DeployInstanceRequest{
+		HostID:           "local",
+		Slug:             "mc-join",
+		GameID:           "minecraft",
+		DisplayName:      "Friends Craft",
+		StartAfterDeploy: false,
+	})
+	if err != nil {
+		t.Fatalf("DeployInstance: %v", err)
+	}
+
+	reqNoHost := httptest.NewRequest(http.MethodGet, "/instances/"+inst.ID, nil)
+	reqNoHost.AddCookie(cookie)
+	recNoHost := httptest.NewRecorder()
+	h.srv.Handler().ServeHTTP(recNoHost, reqNoHost)
+	if recNoHost.Code != http.StatusOK {
+		t.Fatalf("GET /instances/%s expected 200, got %d", inst.ID, recNoHost.Code)
+	}
+	noHostBody := recNoHost.Body.String()
+	for _, want := range []string{"Share With Friends", "Home Network (LAN)", ":25565", "Copy LAN Address", "data-copy=", `href="/network"`} {
+		if !strings.Contains(noHostBody, want) {
+			t.Fatalf("instance detail (without PublicHost) missing %q in:\n%s", want, noHostBody)
+		}
+	}
+
+	// 3. With network.ddns_domain set and status=starting, verify Join Address copy button and starting banner.
+	if err := h.svc.SetSetting(ctx, core.Actor{Type: core.ActorSystem, ID: "test"}, core.Setting{
+		Key:   "network.ddns_domain",
+		Value: "play.example.com",
+	}); err != nil {
+		t.Fatalf("SetSetting network.ddns_domain: %v", err)
+	}
+	inst.Status = core.StatusStarting
+	if err := h.store.UpdateInstance(ctx, inst); err != nil {
+		t.Fatalf("UpdateInstance: %v", err)
+	}
+
+	reqDetail := httptest.NewRequest(http.MethodGet, "/instances/"+inst.ID, nil)
+	reqDetail.AddCookie(cookie)
+	recDetail := httptest.NewRecorder()
+	h.srv.Handler().ServeHTTP(recDetail, reqDetail)
+	if recDetail.Code != http.StatusOK {
+		t.Fatalf("GET /instances/%s expected 200, got %d", inst.ID, recDetail.Code)
+	}
+	detailBody := recDetail.Body.String()
+	for _, want := range []string{
+		"Share With Friends",
+		"play.example.com:25565",
+		"Copy Join Address",
+		"Server is starting up",
+	} {
+		if !strings.Contains(detailBody, want) {
+			t.Fatalf("instance detail missing %q", want)
+		}
+	}
+}
+
 func buildZipBytes(t *testing.T, files map[string]string) []byte {
 	t.Helper()
 	var buf bytes.Buffer
@@ -1595,4 +2232,321 @@ func postMultipartFile(t *testing.T, handler http.Handler, cookie *http.Cookie, 
 	rec := httptest.NewRecorder()
 	handler.ServeHTTP(rec, req)
 	return rec
+}
+
+type fakeSkillsController struct {
+	mu           sync.Mutex
+	info         mcp.SkillsInfo
+	installCalls int
+	installErr   error
+}
+
+func (f *fakeSkillsController) Install(_ context.Context) (*mcp.SkillsInfo, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.installCalls++
+	if f.installErr != nil {
+		return nil, f.installErr
+	}
+	f.info = mcp.SkillsInfo{
+		Installed: true,
+		Version:   "v1.0.0-test",
+		Path:      "/tmp/test-skills",
+		Files:     []string{"realmkeep-ops/SKILL.md", "realmkeep-ops/runbooks/crash-triage.md"},
+	}
+	cp := f.info
+	return &cp, nil
+}
+
+func (f *fakeSkillsController) Status() mcp.SkillsInfo {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.info
+}
+
+func TestMCPSettingsTokenSkillsDialogAndEndpoint(t *testing.T) {
+	h := newTestHarness(t)
+	fakeSkills := &fakeSkillsController{
+		info: mcp.SkillsInfo{Path: "/tmp/test-skills"},
+	}
+	srv := web.NewServerWithDeps("127.0.0.1:0", "v1.0.0-test", h.svc, web.WebDeps{
+		HostID: "local",
+		Skills: fakeSkills,
+	})
+	h.srv = srv
+	cookie := h.seedCompletedSetup("pw123456")
+	ctx := context.Background()
+
+	// 1. /mcp is disabled by default -> 404 (not 303 redirect to /login) even without cookie.
+	recDisabled := httptest.NewRecorder()
+	reqDisabled := httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"initialize"}`))
+	srv.Handler().ServeHTTP(recDisabled, reqDisabled)
+	if recDisabled.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 on disabled /mcp without cookie, got %d (loc=%q)", recDisabled.Code, recDisabled.Header().Get("Location"))
+	}
+
+	// 2. GET /settings renders AI Management card, Connect Any Agent dialog with dynamic host URL & all 5 clients.
+	reqSet := httptest.NewRequest(http.MethodGet, "http://mybox.local:8080/settings", nil)
+	reqSet.Host = "mybox.local:8080"
+	reqSet.AddCookie(cookie)
+	recSet := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(recSet, reqSet)
+	if recSet.Code != http.StatusOK {
+		t.Fatalf("GET /settings expected 200, got %d", recSet.Code)
+	}
+	body := recSet.Body.String()
+	for _, want := range []string{
+		"AI Management (MCP Server &amp; Skills)",
+		"MCP: Disabled",
+		"Skills: Not Installed",
+		"Connect Any Agent",
+		"http://mybox.local:8080/mcp",
+		"Claude Desktop",
+		"Claude Code",
+		"Cursor",
+		"Windsurf / Cline / Continue",
+		"Antigravity / Other MCP Clients",
+		"Do not forward port 8080 or expose",
+		"&lt;YOUR_MCP_TOKEN&gt;",
+	} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("GET /settings missing %q", want)
+		}
+	}
+
+	// 3. POST /settings/mcp enables MCP and sets mode=operator.
+	mcpForm := url.Values{
+		"mcp_enabled": {"true"},
+		"mcp_mode":    {"operator"},
+	}
+	reqSave := httptest.NewRequest(http.MethodPost, "/settings/mcp", strings.NewReader(mcpForm.Encode()))
+	reqSave.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	reqSave.AddCookie(cookie)
+	recSave := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(recSave, reqSave)
+	if recSave.Code != http.StatusSeeOther {
+		t.Fatalf("POST /settings/mcp expected 303, got %d (%s)", recSave.Code, recSave.Body.String())
+	}
+	if stEn, err := h.svc.GetSetting(ctx, mcp.SettingEnabled); err != nil || stEn == nil || stEn.Value != "true" {
+		t.Fatalf("expected mcp.enabled=true, got %+v err=%v", stEn, err)
+	}
+	if stMode, err := h.svc.GetSetting(ctx, mcp.SettingMode); err != nil || stMode == nil || stMode.Value != mcp.ModeOperator {
+		t.Fatalf("expected mcp.mode=operator, got %+v err=%v", stMode, err)
+	}
+
+	// 4. POST /settings/mcp/token rotates bearer token, stores encrypted hash, and displays plaintext ONCE.
+	reqTok := httptest.NewRequest(http.MethodPost, "/settings/mcp/token", nil)
+	reqTok.AddCookie(cookie)
+	recTok := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(recTok, reqTok)
+	if recTok.Code != http.StatusSeeOther {
+		t.Fatalf("POST /settings/mcp/token expected 303, got %d (%s)", recTok.Code, recTok.Body.String())
+	}
+	// Verify token is NOT in redirect URL.
+	if strings.Contains(recTok.Header().Get("Location"), "rk_mcp_") {
+		t.Fatalf("bearer token must not appear in redirect Location: %q", recTok.Header().Get("Location"))
+	}
+
+	// First GET /settings shows plaintext token once and injects it into snippets.
+	reqSetAfterTok := httptest.NewRequest(http.MethodGet, "https://mybox.local:8080/settings", nil)
+	reqSetAfterTok.Host = "mybox.local:8080"
+	reqSetAfterTok.TLS = &tls.ConnectionState{}
+	reqSetAfterTok.AddCookie(cookie)
+	recSetAfterTok := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(recSetAfterTok, reqSetAfterTok)
+	if recSetAfterTok.Code != http.StatusOK {
+		t.Fatalf("GET /settings after token rotation expected 200, got %d", recSetAfterTok.Code)
+	}
+	afterTokBody := recSetAfterTok.Body.String()
+	if !strings.Contains(afterTokBody, "https://mybox.local:8080/mcp") {
+		t.Fatal("expected https://mybox.local:8080/mcp in Connect Any Agent dialog when TLS is active")
+	}
+	if !strings.Contains(afterTokBody, "MCP: Active") {
+		t.Fatal("expected MCP: Active badge after enabling MCP")
+	}
+	idx := strings.Index(afterTokBody, "rk_mcp_")
+	if idx < 0 {
+		t.Fatal("expected newly generated rk_mcp_ token rendered once on GET /settings")
+	}
+	// Extract the 71-char token ("rk_mcp_" + 64 hex chars).
+	plaintextToken := afterTokBody[idx : idx+len("rk_mcp_")+64]
+
+	// Second GET /settings must NOT show the plaintext token again.
+	reqSetSecond := httptest.NewRequest(http.MethodGet, "http://mybox.local:8080/settings", nil)
+	reqSetSecond.Host = "mybox.local:8080"
+	reqSetSecond.AddCookie(cookie)
+	recSetSecond := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(recSetSecond, reqSetSecond)
+	if strings.Contains(recSetSecond.Body.String(), plaintextToken) {
+		t.Fatal("expected plaintext MCP token to be shown only once")
+	}
+
+	// Verify stored setting is hashed + encrypted and redacted in realmkeep.yaml export.
+	stHash, err := h.svc.GetSetting(ctx, mcp.SettingTokenHash)
+	if err != nil || stHash == nil || !stHash.Encrypted {
+		t.Fatalf("expected encrypted mcp.token_hash setting, got %+v err=%v", stHash, err)
+	}
+	if stHash.Value == plaintextToken {
+		t.Fatal("mcp.token_hash must store SHA-256 hash, not plaintext")
+	}
+
+	reqExp := httptest.NewRequest(http.MethodPost, "/settings/export", strings.NewReader(""))
+	reqExp.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	reqExp.AddCookie(cookie)
+	recExp := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(recExp, reqExp)
+	if recExp.Code != http.StatusOK {
+		t.Fatalf("POST /settings/export expected 200, got %d", recExp.Code)
+	}
+	expBody := recExp.Body.String()
+	if strings.Contains(expBody, stHash.Value) || strings.Contains(expBody, plaintextToken) {
+		t.Fatal("MCP token/hash leaked into redacted realmkeep.yaml export")
+	}
+	if !strings.Contains(expBody, "mcp.token_hash: <REDACTED>") && !strings.Contains(expBody, `mcp.token_hash: "<REDACTED>"`) {
+		t.Fatalf("expected mcp.token_hash redacted in export YAML:\n%s", expBody)
+	}
+
+	// 5. POST /settings/mcp/skills triggers on-demand install and updates SQLite settings.
+	reqSkills := httptest.NewRequest(http.MethodPost, "/settings/mcp/skills", nil)
+	reqSkills.AddCookie(cookie)
+	recSkills := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(recSkills, reqSkills)
+	if recSkills.Code != http.StatusSeeOther {
+		t.Fatalf("POST /settings/mcp/skills expected 303, got %d (%s)", recSkills.Code, recSkills.Body.String())
+	}
+	if fakeSkills.installCalls != 1 {
+		t.Fatalf("expected 1 skills Install call, got %d", fakeSkills.installCalls)
+	}
+	if stInst, err := h.svc.GetSetting(ctx, mcp.SettingSkillsInstalled); err != nil || stInst == nil || stInst.Value != "true" {
+		t.Fatalf("expected mcp.skills_installed=true, got %+v err=%v", stInst, err)
+	}
+	if stReq, err := h.svc.GetSetting(ctx, mcp.SettingSkillsRequested); err != nil || stReq == nil || stReq.Value != "true" {
+		t.Fatalf("expected mcp.skills_requested=true, got %+v err=%v", stReq, err)
+	}
+
+	// 6. /mcp auth flow without browser cookie:
+	// 6a. GET /mcp -> 405 Method Not Allowed.
+	recGetMCP := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(recGetMCP, httptest.NewRequest(http.MethodGet, "/mcp", nil))
+	if recGetMCP.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("expected 405 on GET /mcp when enabled, got %d", recGetMCP.Code)
+	}
+
+	// 6b. POST /mcp without Bearer token -> 401 Unauthorized.
+	recNoAuth := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(recNoAuth, httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"initialize"}`)))
+	if recNoAuth.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 on POST /mcp without token, got %d", recNoAuth.Code)
+	}
+
+	// 6c. POST /mcp with wrong Bearer token -> 401 Unauthorized.
+	reqBadTok := httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"initialize"}`))
+	reqBadTok.Header.Set("Authorization", "Bearer rk_mcp_wrongtoken")
+	recBadTok := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(recBadTok, reqBadTok)
+	if recBadTok.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 on POST /mcp with wrong token, got %d", recBadTok.Code)
+	}
+
+	// 6d. POST /mcp with valid Bearer token -> 200 OK JSON-RPC response.
+	reqGoodTok := httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"initialize"}`))
+	reqGoodTok.Header.Set("Authorization", "Bearer "+plaintextToken)
+	reqGoodTok.Header.Set("Content-Type", "application/json")
+	recGoodTok := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(recGoodTok, reqGoodTok)
+	if recGoodTok.Code != http.StatusOK {
+		t.Fatalf("expected 200 on POST /mcp with valid token, got %d (%s)", recGoodTok.Code, recGoodTok.Body.String())
+	}
+	if !strings.Contains(recGoodTok.Body.String(), `"realmkeep"`) {
+		t.Fatalf("expected realmkeep serverInfo in /mcp initialize response, got: %s", recGoodTok.Body.String())
+	}
+}
+
+func TestMCPAutoGenerateTokenOnFirstEnable(t *testing.T) {
+	h := newTestHarness(t)
+	cookie := h.seedCompletedSetup("pw123456")
+	ctx := context.Background()
+
+	// 1. Enable MCP with no existing mcp.token_hash -> auto-generates token and stores pending banner.
+	enableForm := url.Values{
+		"mcp_enabled": {"true"},
+		"mcp_mode":    {"readonly"},
+	}
+	reqEn := httptest.NewRequest(http.MethodPost, "/settings/mcp", strings.NewReader(enableForm.Encode()))
+	reqEn.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	reqEn.AddCookie(cookie)
+	recEn := httptest.NewRecorder()
+	h.srv.Handler().ServeHTTP(recEn, reqEn)
+	if recEn.Code != http.StatusSeeOther {
+		t.Fatalf("POST /settings/mcp expected 303, got %d (%s)", recEn.Code, recEn.Body.String())
+	}
+	loc := recEn.Header().Get("Location")
+	if strings.Contains(loc, "rk_mcp_") {
+		t.Fatalf("bearer token must not appear in redirect Location: %q", loc)
+	}
+	if !strings.Contains(loc, "bearer+token+generated") && !strings.Contains(loc, "bearer%20token%20generated") {
+		t.Fatalf("expected auto-generated flash message in redirect Location, got %q", loc)
+	}
+
+	stHash1, err := h.svc.GetSetting(ctx, mcp.SettingTokenHash)
+	if err != nil || stHash1 == nil || strings.TrimSpace(stHash1.Value) == "" {
+		t.Fatalf("expected mcp.token_hash to be auto-generated, got %+v err=%v", stHash1, err)
+	}
+
+	// 2. First GET /settings displays the auto-generated token once.
+	reqGet1 := httptest.NewRequest(http.MethodGet, "http://mybox.local:8080/settings", nil)
+	reqGet1.Host = "mybox.local:8080"
+	reqGet1.AddCookie(cookie)
+	recGet1 := httptest.NewRecorder()
+	h.srv.Handler().ServeHTTP(recGet1, reqGet1)
+	if recGet1.Code != http.StatusOK {
+		t.Fatalf("GET /settings expected 200, got %d", recGet1.Code)
+	}
+	body1 := recGet1.Body.String()
+	idx := strings.Index(body1, "rk_mcp_")
+	if idx < 0 {
+		t.Fatal("expected auto-generated rk_mcp_ token rendered on first GET /settings")
+	}
+	firstToken := body1[idx : idx+len("rk_mcp_")+64]
+
+	// 3. Second GET /settings does NOT display the token again.
+	reqGet2 := httptest.NewRequest(http.MethodGet, "http://mybox.local:8080/settings", nil)
+	reqGet2.Host = "mybox.local:8080"
+	reqGet2.AddCookie(cookie)
+	recGet2 := httptest.NewRecorder()
+	h.srv.Handler().ServeHTTP(recGet2, reqGet2)
+	if strings.Contains(recGet2.Body.String(), firstToken) {
+		t.Fatal("expected auto-generated plaintext MCP token to be shown only once")
+	}
+
+	// 4. Re-saving MCP settings when a token is already configured must NOT rotate it.
+	resaveForm := url.Values{
+		"mcp_enabled": {"true"},
+		"mcp_mode":    {"operator"},
+	}
+	reqResave := httptest.NewRequest(http.MethodPost, "/settings/mcp", strings.NewReader(resaveForm.Encode()))
+	reqResave.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	reqResave.AddCookie(cookie)
+	recResave := httptest.NewRecorder()
+	h.srv.Handler().ServeHTTP(recResave, reqResave)
+	if recResave.Code != http.StatusSeeOther {
+		t.Fatalf("POST /settings/mcp resave expected 303, got %d", recResave.Code)
+	}
+	if strings.Contains(recResave.Header().Get("Location"), "generated") {
+		t.Fatalf("expected no token generation message on resave, got %q", recResave.Header().Get("Location"))
+	}
+
+	stHash2, err := h.svc.GetSetting(ctx, mcp.SettingTokenHash)
+	if err != nil || stHash2 == nil || stHash2.Value != stHash1.Value {
+		t.Fatalf("expected mcp.token_hash unchanged on resave: before=%q after=%+v err=%v", stHash1.Value, stHash2, err)
+	}
+
+	reqGet3 := httptest.NewRequest(http.MethodGet, "http://mybox.local:8080/settings", nil)
+	reqGet3.Host = "mybox.local:8080"
+	reqGet3.AddCookie(cookie)
+	recGet3 := httptest.NewRecorder()
+	h.srv.Handler().ServeHTTP(recGet3, reqGet3)
+	if strings.Contains(recGet3.Body.String(), "rk_mcp_") {
+		t.Fatal("expected no pending token banner after resave when token already existed")
+	}
 }

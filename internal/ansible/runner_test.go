@@ -164,6 +164,9 @@ func TestDisposableRunnerSuccessAndKeyCleanup(t *testing.T) {
 	if !strings.HasPrefix(seenKeyLine, `from="127.0.0.1,::1",no-agent-forwarding,no-X11-forwarding,no-port-forwarding ssh-ed25519 `) {
 		t.Fatalf("unexpected ephemeral authorized_keys prefix: %q", seenKeyLine)
 	}
+	if !strings.Contains(strings.Join(seenArgs, " "), "--user 0:0") {
+		t.Fatalf("missing --user 0:0 docker arg: %v", seenArgs)
+	}
 	if !strings.Contains(strings.Join(seenArgs, " "), "--network host") || !strings.Contains(strings.Join(seenArgs, " "), DefaultPinnedImageDigest) {
 		t.Fatalf("missing expected docker args: %v", seenArgs)
 	}

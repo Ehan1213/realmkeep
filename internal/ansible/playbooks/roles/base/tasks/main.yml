@@ -21,6 +21,13 @@
   failed_when: false
   check_mode: false
 
+- name: Warn if desired realmkeep GID is already in use
+  ansible.builtin.debug:
+    msg: >-
+      Desired GID {{ realmkeep_gid }} is already allocated ({{ realmkeep_gid_check.stdout }});
+      creating group {{ realmkeep_user }} with the next available GID. Ensure container PUID/PGID matches.
+  when: realmkeep_group_check.rc != 0 and realmkeep_gid_check.rc == 0
+
 - name: Ensure realmkeep group exists
   ansible.builtin.group:
     name: "{{ realmkeep_user }}"
@@ -48,6 +55,13 @@
   changed_when: false
   failed_when: false
   check_mode: false
+
+- name: Warn if desired realmkeep UID is already in use
+  ansible.builtin.debug:
+    msg: >-
+      Desired UID {{ realmkeep_uid }} is already allocated ({{ realmkeep_uid_check.stdout }});
+      creating user {{ realmkeep_user }} with the next available UID. Ensure container PUID/PGID matches.
+  when: realmkeep_user_check.rc != 0 and realmkeep_uid_check.rc == 0
 
 - name: Ensure realmkeep user exists
   ansible.builtin.user:

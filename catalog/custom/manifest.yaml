@@ -1,0 +1,41 @@
+id: custom
+name: Custom Docker Server
+description: Run any dedicated game server Docker image with automatic backups, port management, RAM guardrails, and rollback protection.
+image: ""
+query_mode: manual
+update_mode: none
+startup_timeout_sec: 120
+ram_formula:
+  base_mb: 1024
+  per_player_mb: 256
+  recommended_mb: 4096
+  warning_below_mb: 1024
+  warning_text: "Allocate enough memory for your chosen server image."
+ports: []
+config_schema:
+  - key: IMAGE
+    label: Docker Image
+    type: string
+    required: true
+    help: "Full Docker image reference (e.g. cm2network/valheim:latest)"
+    env_var: "-"
+  - key: PORTS
+    label: Port Mappings
+    type: string
+    required: false
+    help: "Comma-separated host:container/proto (e.g. 7777:7777/udp, 27015:27015/tcp). Append :internal to bind 127.0.0.1 only."
+    env_var: "-"
+  - key: DATA_PATH
+    label: Container Data Path
+    type: string
+    required: false
+    default: "/data"
+    help: "Mount point inside the container for persistent world and config files"
+    env_var: "-"
+  - key: COMMAND
+    label: Command Override
+    type: string
+    required: false
+    advanced: true
+    help: "Optional container command override"
+    env_var: "-"

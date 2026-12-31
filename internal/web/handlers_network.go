@@ -1,14 +1,18 @@
 package web
 
 import (
+	"context"
 	"fmt"
 	"net"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/Ehan1213/realmkeep/internal/config"
 	"github.com/Ehan1213/realmkeep/internal/core"
+	"github.com/Ehan1213/realmkeep/internal/tunnel"
 )
 
 type portRowView struct {
@@ -18,13 +22,20 @@ type portRowView struct {
 
 type networkPageData struct {
 	basePageData
-	Ports           []portRowView
-	DoctorReport    *core.DoctorReport
-	ProbeResult     string
-	ProbeReachable  bool
-	ProvisionRunID  string
-	ProvisionDone   bool
-	ProvisionOutput string
+	Ports               []portRowView
+	DoctorReport        *core.DoctorReport
+	ProbeResult         string
+	ProbeReachable      bool
+	ProvisionRunID      string
+	ProvisionDone       bool
+	ProvisionOutput     string
+	DDNSDomain          string
+	TailscaleEnabled    bool
+	TailscaleIP         string
+	TailscaleAuthKeySet bool
+	PlayitAvailable     bool
+	PlayitEnabled       bool
+	PlayitStatus        tunnel.PlayitStatus
 }
 
 func (s *Server) handleNetworkGet(w http.ResponseWriter, r *http.Request) {
@@ -35,7 +46,19 @@ func (s *Server) handleNetworkGet(w http.ResponseWriter, r *http.Request) {
 func (s *Server) buildNetworkData(r *http.Request) networkPageData {
 	ctx := r.Context()
 	data := networkPageData{
-		basePageData: s.baseData(r, "network", true),
+		basePageData:        s.baseData(r, "network", true),
+		DDNSDomain:          s.getSettingValue(ctx, "network.ddns_domain"),
+		TailscaleEnabled:    strings.EqualFold(s.getSettingValue(ctx, "network.tailscale_enabled"), "true"),
+		TailscaleIP:         s.getSettingValue(ctx, "network.tailscale_ip"),
+		TailscaleAuthKeySet: strings.TrimSpace(s.getSettingValue(ctx, "network.tailscale_auth_key")) != "",
+		PlayitAvailable:     s.deps.Playit != nil,
+		PlayitEnabled:       strings.EqualFold(s.getSettingValue(ctx, "network.playit_enabled"), "true"),
+	}
+	if s.deps.Playit != nil {
+		data.PlayitStatus = s.deps.Playit.Status(ctx)
+		if data.PlayitStatus.Running {
+			data.PlayitEnabled = true
+		}
 	}
 
 	s.mu.RLock()
@@ -129,12 +152,15 @@ func (s *Server) handleNetworkProbePost(w http.ResponseWriter, r *http.Request) 
 	if proto == "" {
 		proto = "tcp"
 	}
+	if proto != "tcp" && proto != "udp" {
+		data := s.buildNetworkData(r)
+		data.FlashError = "Protocol must be tcp or udp"
+		s.render(w, http.StatusBadRequest, "network.html", data)
+		return
+	}
 	host := strings.TrimSpace(r.FormValue("host"))
 	if host == "" {
-		host = strings.TrimSpace(s.getSettingValue(ctx, "network.ddns_domain"))
-	}
-	if host == "" {
-		host = "127.0.0.1"
+		host = s.defaultProbeHost(ctx)
 	}
 
 	var reachable bool
@@ -178,6 +204,16 @@ func (s *Server) handleNetworkProbePost(w http.ResponseWriter, r *http.Request) 
 	s.render(w, http.StatusOK, "network.html", data)
 }
 
+func (s *Server) defaultProbeHost(ctx context.Context) string {
+	if ip := strings.TrimSpace(s.getSettingValue(ctx, "network.public_ip")); ip != "" {
+		return ip
+	}
+	if domain := strings.TrimSpace(s.getSettingValue(ctx, "network.ddns_domain")); domain != "" {
+		return domain
+	}
+	return "127.0.0.1"
+}
+
 func (s *Server) handleNetworkProvisionPost(w http.ResponseWriter, r *http.Request) {
 	runID, ps := s.startProvisionRun(r.Context())
 
@@ -193,4 +229,99 @@ func (s *Server) handleNetworkProvisionPost(w http.ResponseWriter, r *http.Reque
 	}
 
 	http.Redirect(w, r, "/network?run="+runID, http.StatusSeeOther)
+}
+
+func (s *Server) handleNetworkPlayitPost(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	if err := r.ParseForm(); err != nil {
+		data := s.buildNetworkData(r)
+		data.FlashError = "Invalid Playit.gg request"
+		s.render(w, http.StatusBadRequest, "network.html", data)
+		return
+	}
+	if s.deps.Playit == nil {
+		data := s.buildNetworkData(r)
+		data.FlashError = "Playit.gg tunnel manager is not configured on this server"
+		s.render(w, http.StatusNotImplemented, "network.html", data)
+		return
+	}
+
+	action := strings.ToLower(strings.TrimSpace(r.FormValue("action")))
+	switch action {
+	case "enable", "start":
+		st, err := s.deps.Playit.Start(ctx)
+		if err != nil {
+			data := s.buildNetworkData(r)
+			data.FlashError = "Failed to start Playit.gg tunnel: " + err.Error()
+			s.render(w, http.StatusUnprocessableEntity, "network.html", data)
+			return
+		}
+		_ = s.svc.SetSetting(ctx, webActor(), core.Setting{
+			Key:   "network.playit_enabled",
+			Value: "true",
+		})
+		msg := "Playit.gg tunnel enabled"
+		if st.ClaimURL != "" {
+			msg = "Playit.gg tunnel started — click the Claim link below to finish setup"
+		}
+		http.Redirect(w, r, "/network?msg="+url.QueryEscape(msg), http.StatusSeeOther)
+
+	case "disable", "stop":
+		if err := s.deps.Playit.Stop(ctx); err != nil {
+			data := s.buildNetworkData(r)
+			data.FlashError = "Failed to stop Playit.gg tunnel: " + err.Error()
+			s.render(w, http.StatusUnprocessableEntity, "network.html", data)
+			return
+		}
+		_ = s.svc.SetSetting(ctx, webActor(), core.Setting{
+			Key:   "network.playit_enabled",
+			Value: "false",
+		})
+		http.Redirect(w, r, "/network?msg="+url.QueryEscape("Playit.gg tunnel disabled"), http.StatusSeeOther)
+
+	default:
+		data := s.buildNetworkData(r)
+		data.FlashError = "Unknown Playit.gg action"
+		s.render(w, http.StatusBadRequest, "network.html", data)
+	}
+}
+
+func (s *Server) handleNetworkTailscalePost(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	if err := r.ParseForm(); err != nil {
+		data := s.buildNetworkData(r)
+		data.FlashError = "Invalid network settings form"
+		s.render(w, http.StatusBadRequest, "network.html", data)
+		return
+	}
+
+	ddns := strings.TrimSpace(r.FormValue("ddns_domain"))
+	tsEnabled := "false"
+	if parseFormBool(r.FormValue("tailscale_enabled")) {
+		tsEnabled = "true"
+	}
+	tsIP := strings.TrimSpace(r.FormValue("tailscale_ip"))
+	tsAuthKey := strings.TrimSpace(r.FormValue("tailscale_auth_key"))
+
+	items := []core.Setting{
+		{Key: "network.ddns_domain", Value: ddns},
+		{Key: "network.tailscale_enabled", Value: tsEnabled},
+		{Key: "network.tailscale_ip", Value: tsIP},
+	}
+	if tsAuthKey != "" && tsAuthKey != config.RedactedPlaceholder {
+		items = append(items, core.Setting{
+			Key:       "network.tailscale_auth_key",
+			Value:     tsAuthKey,
+			Encrypted: true,
+		})
+	}
+	for _, item := range items {
+		if err := s.svc.SetSetting(ctx, webActor(), item); err != nil {
+			data := s.buildNetworkData(r)
+			data.FlashError = err.Error()
+			s.render(w, http.StatusInternalServerError, "network.html", data)
+			return
+		}
+	}
+	http.Redirect(w, r, "/network?msg="+url.QueryEscape("Remote access settings saved. Click Run Host Hardening to apply Tailscale."), http.StatusSeeOther)
 }

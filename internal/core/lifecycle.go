@@ -111,7 +111,33 @@ func (s *Service) deployInstanceLocked(
 	}
 
 	instID := newID("inst")
-	allocs, err := allocatePortsForManifest(req.HostID, instID, manifest, existingPorts, req.PortOverrides)
+	isCustom := strings.EqualFold(strings.TrimSpace(manifest.ID), "custom") ||
+		(strings.TrimSpace(manifest.Image) == "" && strings.TrimSpace(req.Config["IMAGE"]) != "")
+
+	image := strings.TrimSpace(manifest.Image)
+	if isCustom {
+		customImage := strings.TrimSpace(req.Config["IMAGE"])
+		if customImage == "" {
+			err := fmt.Errorf("%w: config field \"IMAGE\" is required for %s", ErrInvalidInput, manifest.ID)
+			_ = s.RecordAudit(ctx, actor, req.HostID, "", "instance.deploy", "instance", req.Slug, "error", err.Error(), nil)
+			return nil, nil, err
+		}
+		image = customImage
+	}
+
+	manifestForPorts := manifest
+	if len(manifest.Ports) == 0 && strings.TrimSpace(req.Config["PORTS"]) != "" {
+		customSpecs, parseErr := parseCustomPortSpecs(req.Config["PORTS"])
+		if parseErr != nil {
+			_ = s.RecordAudit(ctx, actor, req.HostID, "", "instance.deploy", "instance", req.Slug, "error", parseErr.Error(), nil)
+			return nil, nil, parseErr
+		}
+		cp := *manifest
+		cp.Ports = customSpecs
+		manifestForPorts = &cp
+	}
+
+	allocs, err := allocatePortsForManifest(req.HostID, instID, manifestForPorts, existingPorts, req.PortOverrides)
 	if err != nil {
 		_ = s.RecordAudit(ctx, actor, req.HostID, "", "instance.deploy", "instance", req.Slug, "error", err.Error(), nil)
 		return nil, nil, err
@@ -160,7 +186,7 @@ func (s *Service) deployInstanceLocked(
 		Slug:             req.Slug,
 		GameID:           req.GameID,
 		DisplayName:      displayName,
-		Image:            manifest.Image,
+		Image:            image,
 		Status:           StatusStopped,
 		DesiredState:     "stopped",
 		AutoStart:        req.AutoStart,
@@ -638,6 +664,147 @@ func (s *Service) StopInstance(ctx context.Context, actor Actor, instanceID stri
 	return s.RecordAudit(ctx, actor, inst.HostID, inst.ID, "instance.stop", "instance", inst.ID, "ok", fmt.Sprintf("stopped %s", inst.Slug), map[string]any{
 		"force": force,
 	})
+}
+
+// UpdateResourcesRequest specifies optional post-deploy updates for an instance's
+// metadata and compute resource limits. Nil fields are left unchanged.
+type UpdateResourcesRequest struct {
+	InstanceID       string
+	DisplayName      *string
+	RAMReservationMB *int64
+	RAMLimitMB       *int64
+	CPULimit         *float64
+	IdleTimeoutMin   *int
+	AutoStart        *bool
+}
+
+// UpdateInstanceResources updates instance metadata and/or compute resource limits.
+// If compute limits (RAM or CPU) change, compose.yml is re-rendered and a running
+// instance is safely restarted after RAM pre-flight checks.
+func (s *Service) UpdateInstanceResources(ctx context.Context, actor Actor, req UpdateResourcesRequest) (*Instance, error) {
+	if strings.TrimSpace(req.InstanceID) == "" {
+		return nil, fmt.Errorf("%w: instance_id is required", ErrInvalidInput)
+	}
+
+	initial, err := s.deps.Store.GetInstance(ctx, req.InstanceID)
+	if err != nil {
+		return nil, err
+	}
+
+	mu := s.hostLock(initial.HostID)
+	mu.Lock()
+	defer mu.Unlock()
+
+	inst, err := s.deps.Store.GetInstance(ctx, req.InstanceID)
+	if err != nil {
+		return nil, err
+	}
+
+	computeChanged := false
+	details := make(map[string]any)
+
+	if req.DisplayName != nil {
+		name := strings.TrimSpace(*req.DisplayName)
+		if name == "" {
+			return nil, fmt.Errorf("%w: display_name cannot be empty", ErrInvalidInput)
+		}
+		if name != inst.DisplayName {
+			inst.DisplayName = name
+			details["display_name"] = name
+		}
+	}
+	if req.RAMReservationMB != nil {
+		if *req.RAMReservationMB <= 0 {
+			return nil, fmt.Errorf("%w: ram_reservation_mb must be > 0", ErrInvalidInput)
+		}
+		if *req.RAMReservationMB != inst.RAMReservationMB {
+			inst.RAMReservationMB = *req.RAMReservationMB
+			computeChanged = true
+			details["ram_reservation_mb"] = *req.RAMReservationMB
+		}
+	}
+	if req.RAMLimitMB != nil {
+		if *req.RAMLimitMB <= 0 {
+			return nil, fmt.Errorf("%w: ram_limit_mb must be > 0", ErrInvalidInput)
+		}
+		if *req.RAMLimitMB != inst.RAMLimitMB {
+			inst.RAMLimitMB = *req.RAMLimitMB
+			computeChanged = true
+			details["ram_limit_mb"] = *req.RAMLimitMB
+		}
+	}
+	if inst.RAMLimitMB < inst.RAMReservationMB {
+		return nil, fmt.Errorf("%w: ram_limit_mb (%d) must be >= ram_reservation_mb (%d)", ErrInvalidInput, inst.RAMLimitMB, inst.RAMReservationMB)
+	}
+	if req.CPULimit != nil {
+		if *req.CPULimit <= 0 {
+			return nil, fmt.Errorf("%w: cpu_limit must be > 0", ErrInvalidInput)
+		}
+		if *req.CPULimit != inst.CPULimit {
+			inst.CPULimit = *req.CPULimit
+			computeChanged = true
+			details["cpu_limit"] = *req.CPULimit
+		}
+	}
+	if req.IdleTimeoutMin != nil {
+		if *req.IdleTimeoutMin < 0 {
+			return nil, fmt.Errorf("%w: idle_timeout_min must be >= 0", ErrInvalidInput)
+		}
+		if *req.IdleTimeoutMin != inst.IdleTimeoutMin {
+			inst.IdleTimeoutMin = *req.IdleTimeoutMin
+			details["idle_timeout_min"] = *req.IdleTimeoutMin
+		}
+	}
+	if req.AutoStart != nil {
+		if *req.AutoStart != inst.AutoStart {
+			inst.AutoStart = *req.AutoStart
+			details["auto_start"] = *req.AutoStart
+		}
+	}
+
+	wasRunning := inst.Status == StatusRunning
+	if computeChanged && wasRunning {
+		if _, _, err := s.preFlightRAMLocked(ctx, actor, inst); err != nil {
+			_ = s.RecordAudit(ctx, actor, inst.HostID, inst.ID, "instance.resources_update", "instance", inst.ID, "error", err.Error(), details)
+			return nil, err
+		}
+	}
+
+	if err := s.deps.Store.UpdateInstance(ctx, inst); err != nil {
+		_ = s.RecordAudit(ctx, actor, inst.HostID, inst.ID, "instance.resources_update", "instance", inst.ID, "error", err.Error(), details)
+		return nil, err
+	}
+
+	details["compute_changed"] = computeChanged
+	if computeChanged && s.deps.Catalog != nil && s.docker() != nil {
+		if wasRunning && s.deps.BackupDest != nil && inst.DataDir != "" {
+			if _, err := os.Stat(inst.DataDir); err == nil {
+				_, _ = s.createBackupRecord(ctx, inst, BackupKindPreConfig, "pre-config", "pre-resource-update checkpoint")
+			}
+		}
+
+		if err := s.redeployComposeLocked(ctx, inst); err != nil {
+			_ = s.RecordAudit(ctx, actor, inst.HostID, inst.ID, "instance.resources_update", "instance", inst.ID, "error", err.Error(), details)
+			return inst, err
+		}
+
+		if wasRunning {
+			s.stopLogTailer(inst.ID)
+			s.resetPlayerTracker(inst.ID)
+			if err := s.docker().Stop(ctx, inst.ID, defaultStopTimeout); err != nil && !errors.Is(err, ErrNotFound) {
+				_ = s.RecordAudit(ctx, actor, inst.HostID, inst.ID, "instance.resources_update", "instance", inst.ID, "error", err.Error(), details)
+				return inst, err
+			}
+			if err := s.startAndAwaitHealthyLocked(ctx, inst, false); err != nil {
+				_ = s.RecordAudit(ctx, actor, inst.HostID, inst.ID, "instance.resources_update", "instance", inst.ID, "error", err.Error(), details)
+				return inst, err
+			}
+		}
+	}
+
+	_ = s.RecordAudit(ctx, actor, inst.HostID, inst.ID, "instance.resources_update", "instance", inst.ID, "ok",
+		fmt.Sprintf("updated resources for %s", inst.Slug), details)
+	return inst, nil
 }
 
 // RestartInstance restarts an instance container, awaits health, and re-attaches log tailing.
@@ -1279,6 +1446,82 @@ func (s *Service) queryInstancePlayers(ctx context.Context, inst *Instance) (*Pl
 		Password:   password,
 		Meta:       meta,
 	})
+}
+
+func parseCustomPortSpecs(raw string) ([]PortSpec, error) {
+	fields := strings.FieldsFunc(raw, func(r rune) bool {
+		return r == ',' || r == '\n' || r == '\r'
+	})
+	var specs []PortSpec
+	seen := make(map[string]bool)
+
+	for _, f := range fields {
+		entry := strings.TrimSpace(f)
+		if entry == "" {
+			continue
+		}
+
+		internal := false
+		if strings.HasSuffix(strings.ToLower(entry), ":internal") {
+			internal = true
+			entry = strings.TrimSpace(entry[:len(entry)-len(":internal")])
+		}
+
+		proto := "tcp"
+		if idx := strings.LastIndexByte(entry, '/'); idx >= 0 {
+			proto = strings.ToLower(strings.TrimSpace(entry[idx+1:]))
+			entry = strings.TrimSpace(entry[:idx])
+		}
+		if proto != "tcp" && proto != "udp" {
+			return nil, fmt.Errorf("%w: invalid port protocol %q in %q (expected tcp or udp)", ErrInvalidInput, proto, f)
+		}
+
+		var hostPort, containerPort int
+		var err error
+		if idx := strings.IndexByte(entry, ':'); idx >= 0 {
+			hostStr := strings.TrimSpace(entry[:idx])
+			containerStr := strings.TrimSpace(entry[idx+1:])
+			hostPort, err = strconv.Atoi(hostStr)
+			if err != nil {
+				return nil, fmt.Errorf("%w: invalid host port %q in %q", ErrInvalidInput, hostStr, f)
+			}
+			containerPort, err = strconv.Atoi(containerStr)
+			if err != nil {
+				return nil, fmt.Errorf("%w: invalid container port %q in %q", ErrInvalidInput, containerStr, f)
+			}
+		} else {
+			port, convErr := strconv.Atoi(entry)
+			if convErr != nil {
+				return nil, fmt.Errorf("%w: invalid port %q in %q", ErrInvalidInput, entry, f)
+			}
+			hostPort = port
+			containerPort = port
+		}
+
+		if hostPort <= 0 || hostPort > 65535 || containerPort <= 0 || containerPort > 65535 {
+			return nil, fmt.Errorf("%w: port out of range (1-65535) in %q", ErrInvalidInput, f)
+		}
+
+		prefix := "custom"
+		if internal {
+			prefix = "internal"
+		}
+		purpose := fmt.Sprintf("%s-%d-%s", prefix, containerPort, proto)
+		if seen[purpose] {
+			purpose = fmt.Sprintf("%s-%d-%d-%s", prefix, hostPort, containerPort, proto)
+		}
+		seen[purpose] = true
+
+		specs = append(specs, PortSpec{
+			Purpose:       purpose,
+			Protocol:      proto,
+			ContainerPort: containerPort,
+			DefaultHost:   hostPort,
+			Internal:      internal,
+		})
+	}
+
+	return specs, nil
 }
 
 func allocatePortsForManifest(hostID, instanceID string, m *GameManifest, existing []PortAllocation, overrides map[string]int) ([]PortAllocation, error) {

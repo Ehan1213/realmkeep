@@ -77,6 +77,14 @@ func (d *LocalDestination) excludePaths() []string {
 	return DefaultExcludeDirs
 }
 
+// ExcludedPaths returns a copy of the relative directory paths excluded from backups.
+func (d *LocalDestination) ExcludedPaths() []string {
+	paths := d.excludePaths()
+	out := make([]string, len(paths))
+	copy(out, paths)
+	return out
+}
+
 func (d *LocalDestination) diskSpace(path string) (uint64, uint64, error) {
 	if d.DiskSpaceFunc != nil {
 		return d.DiskSpaceFunc(path)

@@ -7,10 +7,15 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"net/http"
 	"os"
+	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
+	"time"
 
 	"github.com/Ehan1213/realmkeep/internal/backup"
 	"github.com/Ehan1213/realmkeep/internal/catalog"
@@ -23,6 +28,9 @@ import (
 	"github.com/Ehan1213/realmkeep/internal/selfupdate"
 	"github.com/Ehan1213/realmkeep/internal/store"
 	"github.com/Ehan1213/realmkeep/internal/updates"
+	"github.com/Ehan1213/realmkeep/internal/usb"
+	"golang.org/x/crypto/bcrypt"
+	"golang.org/x/term"
 )
 
 type kvSliceFlag []string
@@ -122,9 +130,12 @@ func openCLIService(ctx context.Context, cfg config.RuntimeConfig, profileFixtur
 	}
 
 	fw := &doctor.UFWFirewall{}
+	pubIPFn := doctor.DefaultPublicIPFunc(nil)
 	doc := &doctor.Runner{
-		Firewall: fw,
-		Store:    st,
+		Firewall:      fw,
+		Store:         st,
+		PublicIPFunc:  pubIPFn,
+		PortProbeFunc: doctor.DefaultPortProbeFunc(pubIPFn),
 	}
 
 	cat, err := catalog.NewRegistry()
@@ -946,86 +957,444 @@ func runImport(args []string, stdout, stderr io.Writer) error {
 	return nil
 }
 
-func runISO(args []string, stdout, stderr io.Writer) error {
-	var outPath, hostname, username, sshKey, configPath, networkPath, mirror, binaryURL, staticBinary string
+const (
+	ubuntu2404ReleasesBaseURL = "https://releases.ubuntu.com/24.04/"
+	ubuntu2404SHA256SumsURL   = ubuntu2404ReleasesBaseURL + "SHA256SUMS"
+	defaultUbuntuISOURL       = ubuntu2404ReleasesBaseURL + "ubuntu-24.04.2-live-server-amd64.iso"
+)
 
-	fs := newFlagSet("iso", stderr)
-	fs.StringVar(&outPath, "out", "seed.iso", "Output CIDATA ISO path")
+func parseUbuntu2404LiveServerISO(sha256sums string) (string, bool) {
+	bestName := ""
+	bestPatch := -1
+	for _, line := range strings.Split(sha256sums, "\n") {
+		fields := strings.Fields(line)
+		if len(fields) < 2 {
+			continue
+		}
+		name := strings.TrimPrefix(fields[1], "*")
+		if strings.ContainsAny(name, `/\`) {
+			continue
+		}
+		if !strings.HasPrefix(name, "ubuntu-24.04.") || !strings.HasSuffix(name, "-live-server-amd64.iso") {
+			continue
+		}
+		mid := strings.TrimPrefix(name, "ubuntu-24.04.")
+		mid = strings.TrimSuffix(mid, "-live-server-amd64.iso")
+		if mid == "" {
+			continue
+		}
+		patch, err := strconv.Atoi(mid)
+		if err != nil || patch < 0 {
+			continue
+		}
+		if patch > bestPatch {
+			bestPatch = patch
+			bestName = name
+		}
+	}
+	if bestName == "" {
+		return "", false
+	}
+	return bestName, true
+}
+
+func resolveLatestUbuntuISOURL(ctx context.Context, sumsURL, baseURL, fallbackURL string, client *http.Client) string {
+	if client == nil {
+		client = &http.Client{Timeout: 5 * time.Second}
+	}
+	reqCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, sumsURL, nil)
+	if err != nil {
+		return fallbackURL
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return fallbackURL
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		return fallbackURL
+	}
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 256*1024))
+	if err != nil {
+		return fallbackURL
+	}
+	name, ok := parseUbuntu2404LiveServerISO(string(raw))
+	if !ok {
+		return fallbackURL
+	}
+	return strings.TrimRight(baseURL, "/") + "/" + name
+}
+
+func runISO(args []string, usbMode bool, stdout, stderr io.Writer) error {
+	var outPath, hostname, username, sshKey, configPath, networkPath, mirror, binaryURL, staticBinary, ubuntuISO, ubuntuURL, prebuiltURL, flashDevice, wifiSSID, wifiPassword, storageMode, mcpMode string
+	var dailyBackups, waitReady, noWait, listUSB, flashNow, noFlash, verifyFlash, assumeYes bool
+
+	cmdName := "iso"
+	if usbMode {
+		cmdName = "usb"
+	}
+
+	fs := newFlagSet(cmdName, stderr)
+	fs.StringVar(&outPath, "out", "", "Output ISO path (default: realmkeep-installer.iso for usb/all-in-one, seed.iso for seed)")
+	fs.StringVar(&outPath, "o", "", "Shorthand for --out")
 	fs.StringVar(&hostname, "hostname", "realmkeep", "Target system hostname")
+	fs.StringVar(&storageMode, "storage-mode", string(usb.StorageAuto), "Target OS disk mode (auto or hdd_only)")
+	fs.StringVar(&mcpMode, "mcp-mode", string(usb.MCPInstallNone), "Initial MCP / skills mode (none, readonly, or operator)")
+	fs.BoolVar(&dailyBackups, "daily-backups", true, "Enable automated daily backups on first boot")
 	fs.StringVar(&username, "user", "realmkeep", "Admin SSH username")
-	fs.StringVar(&sshKey, "ssh-key", "", "SSH public key string")
+	fs.StringVar(&sshKey, "ssh-key", "", "Optional SSH public key string")
 	fs.StringVar(&configPath, "config", "", "Optional realmkeep.yaml to embed")
 	fs.StringVar(&networkPath, "network", "", "Optional netplan network-config YAML to embed")
 	fs.StringVar(&mirror, "mirror", "", "Optional Ubuntu APT mirror URL")
 	fs.StringVar(&binaryURL, "binary-url", "", "Optional realmkeep binary download URL")
 	fs.StringVar(&staticBinary, "static-binary", "", "Optional local static realmkeep binary to bundle")
+	fs.StringVar(&ubuntuISO, "ubuntu-iso", "", "Optional Ubuntu Server LTS ISO to remaster into a single bootable USB ISO (requires xorriso)")
+	fs.StringVar(&ubuntuURL, "ubuntu-url", defaultUbuntuISOURL, "Ubuntu Server LTS ISO download URL used by `realmkeep usb` when no local ISO is provided")
+	fs.StringVar(&prebuiltURL, "prebuilt-url", usb.DefaultPrebuiltISOManifestURL, "Pre-built realmkeep-installer.iso manifest (.json) or direct ISO download URL used when xorriso is unavailable")
+	fs.BoolVar(&listUSB, "list-usb", false, "List detected removable USB drives and exit")
+	fs.BoolVar(&flashNow, "flash", false, "Flash the generated ISO directly to a removable USB drive")
+	fs.BoolVar(&noFlash, "no-flash", false, "Skip interactive USB flashing prompt after building the ISO")
+	fs.StringVar(&flashDevice, "device", "", "Target removable USB device path to flash (implies --flash)")
+	fs.StringVar(&wifiSSID, "wifi-ssid", "", "Optional Wi-Fi network name (SSID) for unattended install")
+	fs.StringVar(&wifiPassword, "wifi-password", "", "Optional Wi-Fi password (WPA/WPA2)")
+	fs.BoolVar(&verifyFlash, "verify", true, "Verify written USB bytes via SHA-256 after flashing")
+	fs.BoolVar(&assumeYes, "yes", false, "Skip interactive confirmation prompt before erasing the target USB drive")
+	fs.BoolVar(&waitReady, "wait", false, "Wait for the target machine's Web UI to come online and open it in the browser")
+	fs.BoolVar(&noWait, "no-wait", false, "Exit immediately after creating/flashing the ISO without waiting to open the Web UI")
 	if err := parseFlagsFlexible(fs, args); err != nil {
 		return err
 	}
+	setFlags := explicitFlags(fs)
 
-	buildCfg := iso.BuildConfig{
-		Hostname:           hostname,
-		Username:           username,
-		SSHAuthorizedKey:   sshKey,
-		RealmkeepBinaryURL: binaryURL,
-		UbuntuMirror:       mirror,
-		StaticBinaryPath:   staticBinary,
+	if listUSB {
+		_, err := usb.PrintRemovableDrives(context.Background(), stdout, nil)
+		return err
 	}
 
-	if strings.TrimSpace(configPath) != "" {
-		raw, err := os.ReadFile(configPath)
-		if err != nil {
-			return fmt.Errorf("read config %q: %w", configPath, err)
-		}
-		buildCfg.ExportedYAML = raw
-	}
-	if strings.TrimSpace(networkPath) != "" {
-		raw, err := os.ReadFile(networkPath)
-		if err != nil {
-			return fmt.Errorf("read network config %q: %w", networkPath, err)
-		}
-		buildCfg.NetworkYAML = raw
+	if strings.TrimSpace(flashDevice) != "" {
+		flashNow = true
 	}
 
-	if dir := filepath.Dir(outPath); dir != "" && dir != "." {
-		if err := os.MkdirAll(dir, 0o755); err != nil {
-			return fmt.Errorf("create output directory: %w", err)
+	// Allow positional Ubuntu ISO argument: e.g. `realmkeep usb ubuntu.iso` or `realmkeep iso ubuntu.iso`
+	if strings.TrimSpace(ubuntuISO) == "" && fs.NArg() > 0 {
+		ubuntuISO = strings.TrimSpace(fs.Arg(0))
+	}
+
+	if strings.TrimSpace(outPath) == "" {
+		if usbMode || strings.TrimSpace(ubuntuISO) != "" {
+			outPath = "realmkeep-installer.iso"
+		} else {
+			outPath = "seed.iso"
 		}
 	}
 
-	f, err := os.OpenFile(outPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
-	if err != nil {
-		return fmt.Errorf("create iso %q: %w", outPath, err)
-	}
-	buildErr := iso.BuildCIDATAISO(f, buildCfg)
-	closeErr := f.Close()
-	if buildErr != nil {
-		_ = os.Remove(outPath)
-		return buildErr
-	}
-	if closeErr != nil {
-		return closeErr
+	effectiveHostname := strings.ToLower(strings.TrimSpace(hostname))
+	if effectiveHostname == "" {
+		effectiveHostname = "realmkeep"
 	}
 
-	info, err := os.Stat(outPath)
-	if err == nil {
-		fmt.Fprintf(stdout, "Generated CIDATA seed ISO at %s (%d bytes)\n", outPath, info.Size())
+	var installCfg *usb.InstallConfig
+	if setFlags["storage-mode"] || setFlags["mcp-mode"] || setFlags["daily-backups"] || setFlags["hostname"] {
+		backupsCopy := dailyBackups
+		ic := usb.InstallConfig{
+			Hostname:              effectiveHostname,
+			StorageMode:           usb.StorageMode(strings.TrimSpace(storageMode)),
+			MCPInstallMode:        usb.MCPInstallMode(strings.TrimSpace(mcpMode)),
+			BackupScheduleEnabled: &backupsCopy,
+		}
+		if err := ic.Validate(); err != nil {
+			return fmt.Errorf("%w: %v", core.ErrInvalidInput, err)
+		}
+		installCfg = &ic
+	}
+
+	dashboardURL := fmt.Sprintf("http://%s.local:8080", effectiveHostname)
+	isTTY := isTerminalWriter(stdout)
+	shouldWait := !noWait && (waitReady || (usbMode && isTTY))
+
+	hasCustomSeed := strings.TrimSpace(sshKey) != "" ||
+		strings.TrimSpace(configPath) != "" ||
+		strings.TrimSpace(networkPath) != "" ||
+		strings.TrimSpace(mirror) != "" ||
+		strings.TrimSpace(binaryURL) != "" ||
+		strings.TrimSpace(staticBinary) != "" ||
+		effectiveHostname != "realmkeep" ||
+		(strings.TrimSpace(username) != "" && strings.TrimSpace(username) != "realmkeep")
+
+	_, xorrisoErr := exec.LookPath("xorriso")
+	usePrebuilt := usbMode && strings.TrimSpace(ubuntuISO) == "" && xorrisoErr != nil && !hasCustomSeed
+
+	if usePrebuilt {
+		fmt.Fprintf(stdout, "xorriso not found locally; downloading pre-built %s...\n", filepath.Base(outPath))
+		if _, err := usb.DownloadPrebuiltISO(context.Background(), prebuiltURL, outPath, stdout); err != nil {
+			return fmt.Errorf("download pre-built installer ISO (install xorriso to build locally): %w", err)
+		}
+		if info, statErr := os.Stat(outPath); statErr == nil {
+			fmt.Fprintf(stdout, "Downloaded all-in-one bootable ISO to %s (%s)\n", outPath, usb.FormatSize(uint64(info.Size())))
+		}
 	} else {
-		fmt.Fprintf(stdout, "Generated CIDATA seed ISO at %s\n", outPath)
+		if usbMode && strings.TrimSpace(ubuntuISO) == "" {
+			resolved, err := resolveOrDownloadUbuntuISO(context.Background(), ubuntuURL, stdout)
+			if err != nil {
+				return err
+			}
+			ubuntuISO = resolved
+		}
+
+		buildCfg := iso.BuildConfig{
+			Hostname:           hostname,
+			Username:           username,
+			SSHAuthorizedKey:   sshKey,
+			RealmkeepBinaryURL: binaryURL,
+			UbuntuMirror:       mirror,
+			StaticBinaryPath:   staticBinary,
+			WiFiSSID:           strings.TrimSpace(wifiSSID),
+			WiFiPassword:       wifiPassword,
+			InstallConfig:      installCfg,
+		}
+
+		if strings.TrimSpace(configPath) != "" {
+			raw, err := os.ReadFile(configPath)
+			if err != nil {
+				return fmt.Errorf("read config %q: %w", configPath, err)
+			}
+			buildCfg.ExportedYAML = raw
+		}
+		if strings.TrimSpace(networkPath) != "" {
+			raw, err := os.ReadFile(networkPath)
+			if err != nil {
+				return fmt.Errorf("read network config %q: %w", networkPath, err)
+			}
+			buildCfg.NetworkYAML = raw
+		}
+
+		if dir := filepath.Dir(outPath); dir != "" && dir != "." {
+			if err := os.MkdirAll(dir, 0o755); err != nil {
+				return fmt.Errorf("create output directory: %w", err)
+			}
+		}
+
+		if strings.TrimSpace(ubuntuISO) != "" {
+			if err := iso.BuildAllInOneISO(context.Background(), ubuntuISO, outPath, buildCfg); err != nil {
+				return err
+			}
+			if info, statErr := os.Stat(outPath); statErr == nil {
+				fmt.Fprintf(stdout, "Generated all-in-one bootable ISO at %s (%s)\n", outPath, usb.FormatSize(uint64(info.Size())))
+			} else {
+				fmt.Fprintf(stdout, "Generated all-in-one bootable ISO at %s\n", outPath)
+			}
+		} else {
+			f, err := os.OpenFile(outPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
+			if err != nil {
+				return fmt.Errorf("create iso %q: %w", outPath, err)
+			}
+			buildErr := iso.BuildCIDATAISO(f, buildCfg)
+			closeErr := f.Close()
+			if buildErr != nil {
+				_ = os.Remove(outPath)
+				return buildErr
+			}
+			if closeErr != nil {
+				return closeErr
+			}
+
+			if info, statErr := os.Stat(outPath); statErr == nil {
+				fmt.Fprintf(stdout, "Generated CIDATA seed ISO at %s (%d bytes)\n", outPath, info.Size())
+			} else {
+				fmt.Fprintf(stdout, "Generated CIDATA seed ISO at %s\n", outPath)
+			}
+			fmt.Fprintf(stdout, "Post-install URL: %s\n", dashboardURL)
+			if shouldWait {
+				return waitForDashboardAndOpenBrowser(dashboardURL, stdout)
+			}
+			return nil
+		}
+	}
+
+	var wifiCfg *usb.WiFiConfig
+	if strings.TrimSpace(wifiSSID) != "" {
+		wifiCfg = &usb.WiFiConfig{
+			SSID:     strings.TrimSpace(wifiSSID),
+			Password: wifiPassword,
+		}
+	}
+
+	flashed := false
+	shouldOfferFlash := !noFlash && (flashNow || (usbMode && isTTY))
+	if shouldOfferFlash {
+		didFlash, _, err := usb.RunInteractiveFlash(context.Background(), usb.InteractiveFlashOptions{
+			ISOPath:       outPath,
+			DevicePath:    flashDevice,
+			Verify:        verifyFlash,
+			AssumeYes:     assumeYes,
+			Interactive:   isTTY,
+			WiFi:          wifiCfg,
+			InstallConfig: installCfg,
+			Stdin:         os.Stdin,
+			Stdout:        stdout,
+		})
+		if err != nil {
+			return err
+		}
+		flashed = didFlash
+	}
+
+	fmt.Fprintf(stdout, "\nNext steps:\n")
+	if flashed {
+		fmt.Fprintf(stdout, "  1. Plug the USB drive and an Ethernet cable into your old PC.\n")
+		fmt.Fprintf(stdout, "  2. Power on the old PC and boot from the USB drive (usually F12, F2, or Del at startup).\n")
+		fmt.Fprintf(stdout, "  3. Wait ~10 minutes for the unattended install to finish.\n")
+		fmt.Fprintf(stdout, "  4. Dashboard URL: %s\n", dashboardURL)
+	} else {
+		fmt.Fprintf(stdout, "  1. Flash %s to a USB drive with `realmkeep usb --flash` (or Rufus / balenaEtcher / Raspberry Pi Imager).\n", outPath)
+		fmt.Fprintf(stdout, "  2. Plug the USB drive and an Ethernet cable into your old PC and boot from USB.\n")
+		fmt.Fprintf(stdout, "  3. Wait ~10 minutes for the unattended install to finish.\n")
+		fmt.Fprintf(stdout, "  4. Dashboard URL: %s\n", dashboardURL)
+	}
+
+	if shouldWait {
+		return waitForDashboardAndOpenBrowser(dashboardURL, stdout)
 	}
 	return nil
 }
 
+func isTerminalWriter(w io.Writer) bool {
+	f, ok := w.(*os.File)
+	if !ok {
+		return false
+	}
+	st, err := f.Stat()
+	if err != nil {
+		return false
+	}
+	return (st.Mode() & os.ModeCharDevice) != 0
+}
+
+func waitForDashboardAndOpenBrowser(dashboardURL string, stdout io.Writer) error {
+	healthzURL := strings.TrimRight(dashboardURL, "/") + "/healthz"
+	fmt.Fprintf(stdout, "\nWaiting for %s to come online (press Ctrl+C to skip)...\n", dashboardURL)
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	client := &http.Client{Timeout: 3 * time.Second}
+	ticker := time.NewTicker(5 * time.Second)
+	defer ticker.Stop()
+
+	check := func() bool {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, healthzURL, nil)
+		if err != nil {
+			return false
+		}
+		resp, err := client.Do(req)
+		if err != nil {
+			return false
+		}
+		_ = resp.Body.Close()
+		return resp.StatusCode == http.StatusOK
+	}
+
+	for {
+		if check() {
+			fmt.Fprintf(stdout, "Realmkeep is online at %s! Opening in your browser...\n", dashboardURL)
+			if err := openBrowserURL(dashboardURL); err != nil {
+				fmt.Fprintf(stdout, "Could not auto-open browser (%v). Open %s manually.\n", err, dashboardURL)
+			}
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			fmt.Fprintf(stdout, "\nStopped waiting. Open %s once installation completes.\n", dashboardURL)
+			return nil
+		case <-ticker.C:
+		}
+	}
+}
+
+func openBrowserURL(targetURL string) error {
+	return usb.OpenBrowserURL(targetURL)
+}
+
+func resolveOrDownloadUbuntuISO(ctx context.Context, downloadURL string, stdout io.Writer) (string, error) {
+	cacheDir, err := os.UserCacheDir()
+	if err != nil || strings.TrimSpace(cacheDir) == "" {
+		cacheDir = os.TempDir()
+	}
+	cachedPath := filepath.Join(cacheDir, "realmkeep", "ubuntu-24.04-live-server-amd64.iso")
+
+	// Reuse any local Ubuntu Server LTS ISO already on disk before downloading.
+	candidates := []string{
+		cachedPath,
+		"ubuntu-24.04-live-server-amd64.iso",
+		filepath.Join(".dev-qemu", "ubuntu-24.04-live-server-amd64.iso"),
+	}
+	if matches, err := filepath.Glob("ubuntu-24.04*-live-server-amd64.iso"); err == nil {
+		candidates = append(candidates, matches...)
+	}
+	for _, p := range candidates {
+		if st, err := os.Stat(p); err == nil && !st.IsDir() && st.Size() > 100*1024*1024 {
+			fmt.Fprintf(stdout, "Using local Ubuntu Server ISO: %s\n", p)
+			return p, nil
+		}
+	}
+
+	if downloadURL == defaultUbuntuISOURL {
+		downloadURL = resolveLatestUbuntuISOURL(ctx, ubuntu2404SHA256SumsURL, ubuntu2404ReleasesBaseURL, defaultUbuntuISOURL, nil)
+	}
+	if err := os.MkdirAll(filepath.Dir(cachedPath), 0o755); err != nil {
+		return "", fmt.Errorf("create cache dir: %w", err)
+	}
+	fmt.Fprintf(stdout, "Downloading Ubuntu Server 24.04 LTS ISO to %s...\n", cachedPath)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, downloadURL, nil)
+	if err != nil {
+		return "", fmt.Errorf("build download request: %w", err)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return "", fmt.Errorf("download Ubuntu ISO: %w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return "", fmt.Errorf("download Ubuntu ISO: unexpected HTTP %d from %s", resp.StatusCode, downloadURL)
+	}
+
+	tmpPath := cachedPath + ".part"
+	f, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
+	if err != nil {
+		return "", fmt.Errorf("create temp ISO file: %w", err)
+	}
+	if _, err := io.Copy(f, resp.Body); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmpPath)
+		return "", fmt.Errorf("write Ubuntu ISO: %w", err)
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(tmpPath)
+		return "", fmt.Errorf("close Ubuntu ISO: %w", err)
+	}
+	if err := os.Rename(tmpPath, cachedPath); err != nil {
+		_ = os.Remove(tmpPath)
+		return "", fmt.Errorf("finalize Ubuntu ISO cache: %w", err)
+	}
+	return cachedPath, nil
+}
+
 func runSelfUpdate(args []string, stdout, stderr io.Writer) error {
-	var checkOnly, yes, jsonOut bool
-	var repo, binPath, baseURL, healthzURL string
+	var checkOnly, yes, jsonOut, applyHelper bool
+	var repo, binPath, backupPath, baseURL, healthzURL string
 	restartCmd := os.Getenv("REALMKEEP_RESTART_CMD")
 
 	fs := newFlagSet("self-update", stderr)
 	fs.BoolVar(&checkOnly, "check", false, "Only check for available updates")
 	fs.BoolVar(&yes, "yes", false, "Confirm applying the binary update")
+	fs.BoolVar(&applyHelper, "apply-helper", false, "Internal: run detached restart, /healthz check, and rollback")
 	fs.StringVar(&repo, "repo", selfupdate.DefaultRepo, "GitHub repository owner/name")
 	fs.StringVar(&binPath, "binary", "", "Target binary path (defaults to current executable)")
+	fs.StringVar(&backupPath, "backup", "", "Internal: backup binary path for --apply-helper rollback")
 	fs.StringVar(&baseURL, "base-url", selfupdate.DefaultBaseURL, "GitHub API base URL")
 	fs.StringVar(&healthzURL, "healthz-url", "", "Optional /healthz URL to verify after swap")
 	fs.StringVar(&restartCmd, "restart-cmd", restartCmd, "Command used to restart the daemon after binary swap")
@@ -1052,6 +1421,12 @@ func runSelfUpdate(args []string, stdout, stderr io.Writer) error {
 	}
 
 	ctx := context.Background()
+	if applyHelper {
+		if strings.TrimSpace(backupPath) == "" {
+			backupPath = binPath + ".bak"
+		}
+		return updater.VerifyAndRollback(ctx, binPath, backupPath)
+	}
 	info, err := updater.CheckLatest(ctx)
 	if err != nil {
 		return err
@@ -1088,6 +1463,81 @@ func runSelfUpdate(args []string, stdout, stderr io.Writer) error {
 		return writeJSONOut(stdout, info)
 	}
 	fmt.Fprintf(stdout, "Updated realmkeep binary at %s to %s\n", binPath, info.LatestVersion)
+	return nil
+}
+
+func runResetPassword(args []string, stdout, stderr io.Writer) error {
+	cfg := config.Default()
+	var password string
+
+	fs := newFlagSet("reset-password", stderr)
+	fs.StringVar(&cfg.DBPath, "db", cfg.DBPath, "SQLite database path")
+	fs.StringVar(&cfg.DataDir, "data-dir", cfg.DataDir, "Base data directory")
+	fs.StringVar(&password, "password", "", "New admin password (omit for interactive hidden prompt)")
+	if err := parseFlagsFlexible(fs, args); err != nil {
+		return err
+	}
+
+	if strings.TrimSpace(password) == "" {
+		fd := int(os.Stdin.Fd())
+		if !term.IsTerminal(fd) {
+			return fmt.Errorf("%w: --password is required when stdin is not a terminal", core.ErrInvalidInput)
+		}
+		fmt.Fprint(stdout, "New admin password: ")
+		p1, err := term.ReadPassword(fd)
+		fmt.Fprintln(stdout)
+		if err != nil {
+			return fmt.Errorf("read password: %w", err)
+		}
+		fmt.Fprint(stdout, "Confirm admin password: ")
+		p2, err := term.ReadPassword(fd)
+		fmt.Fprintln(stdout)
+		if err != nil {
+			return fmt.Errorf("read password confirmation: %w", err)
+		}
+		if string(p1) != string(p2) {
+			return fmt.Errorf("%w: passwords do not match", core.ErrInvalidInput)
+		}
+		password = string(p1)
+	}
+
+	if strings.TrimSpace(password) == "" {
+		return fmt.Errorf("%w: password cannot be empty", core.ErrInvalidInput)
+	}
+
+	hash, err := bcrypt.GenerateFromPassword([]byte(password), bcrypt.DefaultCost)
+	if err != nil {
+		return fmt.Errorf("hash password: %w", err)
+	}
+
+	ctx := context.Background()
+	st, err := store.Open(ctx, cfg.DBPath)
+	if err != nil {
+		return fmt.Errorf("open store: %w", err)
+	}
+	defer st.Close()
+
+	if err := st.SetSetting(ctx, core.Setting{
+		Key:   "auth.admin_password_hash",
+		Value: string(hash),
+	}); err != nil {
+		return fmt.Errorf("save password hash: %w", err)
+	}
+
+	nextVersion := 2
+	if cur, err := st.GetSetting(ctx, "auth.token_version"); err == nil && cur != nil {
+		if n, convErr := strconv.Atoi(strings.TrimSpace(cur.Value)); convErr == nil && n >= 1 {
+			nextVersion = n + 1
+		}
+	}
+	if err := st.SetSetting(ctx, core.Setting{
+		Key:   "auth.token_version",
+		Value: strconv.Itoa(nextVersion),
+	}); err != nil {
+		return fmt.Errorf("bump token version: %w", err)
+	}
+
+	fmt.Fprintf(stdout, "Admin password updated and existing browser sessions invalidated (token version %d).\n", nextVersion)
 	return nil
 }
 

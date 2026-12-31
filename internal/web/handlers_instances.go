@@ -6,8 +6,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
+	"os"
 	"sort"
 	"strconv"
 	"strings"
@@ -22,6 +24,14 @@ type instanceNewPageData struct {
 	DefaultSlug      string
 	RAMReservationMB int64
 	RAMLimitMB       int64
+	MemoryValue      string
+	MemoryUnit       string
+	RAMResValue      string
+	RAMResUnit       string
+	RAMLimValue      string
+	RAMLimUnit       string
+	HostUsableRAMMB  int64
+	HostTotalRAMMB   int64
 	CPULimit         string
 	BasicFields      []core.ConfigField
 	AdvancedFields   []core.ConfigField
@@ -42,6 +52,18 @@ type instanceDetailPageData struct {
 	Ports              []core.PortAllocation
 	Manifest           *core.GameManifest
 	JoinNotes          string
+	PublicHost         string
+	PrimaryJoinAddress string
+	LANJoinAddress     string
+	PrimaryJoinPort    int
+	HostUsableRAMMB    int64
+	MemoryValue        string
+	MemoryUnit         string
+	RAMResValue        string
+	RAMResUnit         string
+	RAMLimValue        string
+	RAMLimUnit         string
+	DevMode            bool
 	ShowPlayerOverride bool
 	SupportsMods       bool
 	ModDir             string
@@ -67,11 +89,30 @@ func (s *Server) buildInstanceNewData(r *http.Request, selectedID string) instan
 		return data
 	}
 
-	games, err := cat.ListGames()
+	if host, hErr := s.resolveHost(r.Context()); hErr == nil && host != nil {
+		data.HostTotalRAMMB = host.RAMTotalMB
+		data.HostUsableRAMMB = s.resolveUsableRAMMB(host)
+	}
+
+	allGames, err := cat.ListGames()
 	if err != nil {
 		data.FlashError = err.Error()
 		return data
 	}
+
+	var regularGames []core.GameManifest
+	var customGames []core.GameManifest
+	for _, g := range allGames {
+		if g.ID == "dummy" && !s.deps.DevMode && selectedID != "dummy" {
+			continue
+		}
+		if g.ID == "custom" {
+			customGames = append(customGames, g)
+		} else {
+			regularGames = append(regularGames, g)
+		}
+	}
+	games := append(regularGames, customGames...)
 	data.Games = games
 	if len(games) == 0 {
 		return data
@@ -100,6 +141,9 @@ func (s *Server) buildInstanceNewData(r *http.Request, selectedID string) instan
 	if data.RAMLimitMB < data.RAMReservationMB {
 		data.RAMLimitMB = data.RAMReservationMB
 	}
+	data.MemoryValue, data.MemoryUnit = splitMemoryInput(data.RAMLimitMB)
+	data.RAMResValue, data.RAMResUnit = splitMemoryInput(data.RAMReservationMB)
+	data.RAMLimValue, data.RAMLimUnit = splitMemoryInput(data.RAMLimitMB)
 
 	for _, f := range chosen.ConfigSchema {
 		if f.Advanced {
@@ -140,11 +184,43 @@ func (s *Server) handleInstanceCreatePost(w http.ResponseWriter, r *http.Request
 			Env:              make(map[string]string),
 			PortOverrides:    make(map[string]int),
 		}
-		if v, err := strconv.ParseInt(strings.TrimSpace(r.FormValue("ram_reservation_mb")), 10, 64); err == nil {
-			req.RAMReservationMB = v
+		if memVal := strings.TrimSpace(r.FormValue("memory_value")); memVal != "" {
+			mb, err := parseMemoryMB(memVal, r.FormValue("memory_unit"))
+			if err != nil {
+				data := s.buildInstanceNewData(r, gameID)
+				data.FlashError = err.Error()
+				s.render(w, http.StatusBadRequest, "instance_new.html", data)
+				return
+			}
+			req.RAMReservationMB = mb
+			req.RAMLimitMB = mb
+		} else {
+			if v, err := strconv.ParseInt(strings.TrimSpace(r.FormValue("ram_reservation_mb")), 10, 64); err == nil {
+				req.RAMReservationMB = v
+			}
+			if v, err := strconv.ParseInt(strings.TrimSpace(r.FormValue("ram_limit_mb")), 10, 64); err == nil {
+				req.RAMLimitMB = v
+			}
 		}
-		if v, err := strconv.ParseInt(strings.TrimSpace(r.FormValue("ram_limit_mb")), 10, 64); err == nil {
-			req.RAMLimitMB = v
+		if resVal := strings.TrimSpace(r.FormValue("ram_reservation_value")); resVal != "" {
+			mb, err := parseMemoryMB(resVal, r.FormValue("ram_reservation_unit"))
+			if err != nil {
+				data := s.buildInstanceNewData(r, gameID)
+				data.FlashError = "Invalid RAM reservation: " + err.Error()
+				s.render(w, http.StatusBadRequest, "instance_new.html", data)
+				return
+			}
+			req.RAMReservationMB = mb
+		}
+		if limVal := strings.TrimSpace(r.FormValue("ram_limit_value")); limVal != "" {
+			mb, err := parseMemoryMB(limVal, r.FormValue("ram_limit_unit"))
+			if err != nil {
+				data := s.buildInstanceNewData(r, gameID)
+				data.FlashError = "Invalid RAM limit: " + err.Error()
+				s.render(w, http.StatusBadRequest, "instance_new.html", data)
+				return
+			}
+			req.RAMLimitMB = mb
 		}
 		if v, err := strconv.ParseFloat(strings.TrimSpace(r.FormValue("cpu_limit")), 64); err == nil {
 			req.CPULimit = v
@@ -228,10 +304,48 @@ func (s *Server) buildInstanceDetailData(r *http.Request, id string) (instanceDe
 	data.Stats = stats
 	data.Players = players
 	data.Diagnosis = parseDiagnosisJSON(inst.LastDiagnosisJSON)
+	data.DevMode = s.deps.DevMode
+
+	data.MemoryValue, data.MemoryUnit = splitMemoryInput(inst.RAMLimitMB)
+	data.RAMResValue, data.RAMResUnit = splitMemoryInput(inst.RAMReservationMB)
+	data.RAMLimValue, data.RAMLimUnit = splitMemoryInput(inst.RAMLimitMB)
+
+	var host *core.Host
+	if h, hErr := s.resolveHost(ctx); hErr == nil && h != nil {
+		host = h
+		data.HostUsableRAMMB = s.resolveUsableRAMMB(h)
+	}
+	if ddns := strings.TrimSpace(s.getSettingValue(ctx, "network.ddns_domain")); ddns != "" {
+		data.PublicHost = ddns
+	} else if pubIP := strings.TrimSpace(s.getSettingValue(ctx, "network.public_ip")); pubIP != "" {
+		data.PublicHost = pubIP
+	}
 
 	ports, err := s.svc.Store().ListInstancePorts(ctx, inst.ID)
 	if err == nil {
 		data.Ports = ports
+		var primaryPort *core.PortAllocation
+		for i := range ports {
+			p := &ports[i]
+			if p.BindAddr == "127.0.0.1" {
+				continue
+			}
+			if primaryPort == nil {
+				primaryPort = p
+			}
+			if strings.EqualFold(p.Purpose, "game") {
+				primaryPort = p
+				break
+			}
+		}
+		if primaryPort != nil && primaryPort.HostPort > 0 {
+			data.PrimaryJoinPort = primaryPort.HostPort
+			if data.PublicHost != "" {
+				data.PrimaryJoinAddress = fmt.Sprintf("%s:%d", data.PublicHost, primaryPort.HostPort)
+			} else if lanHost := resolveLANHost(host, r); lanHost != "" {
+				data.LANJoinAddress = fmt.Sprintf("%s:%d", lanHost, primaryPort.HostPort)
+			}
+		}
 	}
 
 	cfgMap := parseStringMap(inst.ConfigJSON)
@@ -243,7 +357,7 @@ func (s *Server) buildInstanceDetailData(r *http.Request, id string) (instanceDe
 		if m, mErr := cat.GetGame(inst.GameID); mErr == nil && m != nil {
 			data.Manifest = m
 			data.JoinNotes = m.JoinNotes
-			data.ShowPlayerOverride = m.QueryMode == "log-parser" || inst.GameID == "dragonwilds"
+			data.ShowPlayerOverride = m.QueryMode == "log-parser" || m.QueryMode == "manual"
 			data.SupportsMods = strings.TrimSpace(m.ModDir) != ""
 			data.ModDir = m.ModDir
 
@@ -259,9 +373,6 @@ func (s *Server) buildInstanceDetailData(r *http.Request, id string) (instanceDe
 			}
 		}
 	}
-	if !data.ShowPlayerOverride && inst.GameID == "dragonwilds" {
-		data.ShowPlayerOverride = true
-	}
 
 	if rc, logErr := s.svc.InstanceLogs(ctx, inst.ID, core.LogOptions{Follow: false, Tail: 50}); logErr == nil {
 		raw, _ := io.ReadAll(io.LimitReader(rc, 64*1024))
@@ -270,6 +381,126 @@ func (s *Server) buildInstanceDetailData(r *http.Request, id string) (instanceDe
 	}
 
 	return data, nil
+}
+
+func (s *Server) handleInstanceResources(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	id := r.PathValue("id")
+
+	req := core.UpdateResourcesRequest{
+		InstanceID: id,
+	}
+
+	if strings.Contains(r.Header.Get("Content-Type"), "application/json") {
+		if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&req); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON request"})
+			return
+		}
+		req.InstanceID = id
+	} else {
+		if err := r.ParseForm(); err != nil {
+			s.renderInstanceDetailError(w, r, id, http.StatusBadRequest, "Invalid resources form")
+			return
+		}
+
+		if r.PostForm.Has("display_name") {
+			v := strings.TrimSpace(r.FormValue("display_name"))
+			req.DisplayName = &v
+		}
+
+		if memVal := strings.TrimSpace(r.FormValue("memory_value")); memVal != "" {
+			mb, err := parseMemoryMB(memVal, r.FormValue("memory_unit"))
+			if err != nil {
+				s.renderInstanceDetailError(w, r, id, http.StatusBadRequest, err.Error())
+				return
+			}
+			resMB := mb
+			limMB := mb
+			req.RAMReservationMB = &resMB
+			req.RAMLimitMB = &limMB
+		} else {
+			if raw := strings.TrimSpace(r.FormValue("ram_reservation_mb")); raw != "" {
+				v, err := strconv.ParseInt(raw, 10, 64)
+				if err != nil {
+					s.renderInstanceDetailError(w, r, id, http.StatusBadRequest, "Invalid RAM reservation MB")
+					return
+				}
+				req.RAMReservationMB = &v
+			}
+			if raw := strings.TrimSpace(r.FormValue("ram_limit_mb")); raw != "" {
+				v, err := strconv.ParseInt(raw, 10, 64)
+				if err != nil {
+					s.renderInstanceDetailError(w, r, id, http.StatusBadRequest, "Invalid RAM limit MB")
+					return
+				}
+				req.RAMLimitMB = &v
+			}
+		}
+
+		if resVal := strings.TrimSpace(r.FormValue("ram_reservation_value")); resVal != "" {
+			mb, err := parseMemoryMB(resVal, r.FormValue("ram_reservation_unit"))
+			if err != nil {
+				s.renderInstanceDetailError(w, r, id, http.StatusBadRequest, "Invalid RAM reservation: "+err.Error())
+				return
+			}
+			req.RAMReservationMB = &mb
+		}
+		if limVal := strings.TrimSpace(r.FormValue("ram_limit_value")); limVal != "" {
+			mb, err := parseMemoryMB(limVal, r.FormValue("ram_limit_unit"))
+			if err != nil {
+				s.renderInstanceDetailError(w, r, id, http.StatusBadRequest, "Invalid RAM limit: "+err.Error())
+				return
+			}
+			req.RAMLimitMB = &mb
+		}
+
+		if raw := strings.TrimSpace(r.FormValue("cpu_limit")); raw != "" {
+			v, err := strconv.ParseFloat(raw, 64)
+			if err != nil {
+				s.renderInstanceDetailError(w, r, id, http.StatusBadRequest, "Invalid CPU limit")
+				return
+			}
+			req.CPULimit = &v
+		}
+
+		if raw := strings.TrimSpace(r.FormValue("idle_timeout_min")); raw != "" {
+			v, err := strconv.Atoi(raw)
+			if err != nil {
+				s.renderInstanceDetailError(w, r, id, http.StatusBadRequest, "Invalid idle timeout")
+				return
+			}
+			req.IdleTimeoutMin = &v
+		}
+
+		if r.PostForm.Has("auto_start_present") || r.PostForm.Has("auto_start") {
+			b := parseFormBool(r.FormValue("auto_start"))
+			req.AutoStart = &b
+		}
+	}
+
+	inst, err := s.svc.UpdateInstanceResources(ctx, webActor(), req)
+	if err != nil {
+		status := http.StatusUnprocessableEntity
+		if errors.Is(err, core.ErrNotFound) {
+			status = http.StatusNotFound
+		} else if errors.Is(err, core.ErrInvalidInput) {
+			status = http.StatusBadRequest
+		} else if errors.Is(err, core.ErrInsufficientRAM) {
+			status = http.StatusInsufficientStorage
+		}
+		if wantsJSON(r) {
+			writeJSON(w, status, map[string]string{"error": err.Error()})
+			return
+		}
+		s.renderInstanceDetailError(w, r, id, status, err.Error())
+		return
+	}
+
+	if wantsJSON(r) {
+		writeJSON(w, http.StatusOK, inst)
+		return
+	}
+	http.Redirect(w, r, "/instances/"+id+"?msg="+url.QueryEscape("Updated instance settings & resources"), http.StatusSeeOther)
 }
 
 func (s *Server) handleInstanceConfigPost(w http.ResponseWriter, r *http.Request) {
@@ -295,11 +526,17 @@ func (s *Server) handleInstanceConfigPost(w http.ResponseWriter, r *http.Request
 	mode := r.FormValue("mode")
 
 	if mode == "raw" {
-		if rawCfg := r.FormValue("raw_config"); strings.TrimSpace(rawCfg) != "" || r.PostForm.Has("raw_config") {
+		rawCfg := r.FormValue("raw_config")
+		if strings.TrimSpace(rawCfg) != "" {
 			cfgMap = parseKeyValueLines(rawCfg)
+		} else if parseFormBool(r.FormValue("clear_config")) {
+			cfgMap = make(map[string]string)
 		}
-		if rawEnv := r.FormValue("raw_env"); strings.TrimSpace(rawEnv) != "" || r.PostForm.Has("raw_env") {
+		rawEnv := r.FormValue("raw_env")
+		if strings.TrimSpace(rawEnv) != "" {
 			envMap = parseKeyValueLines(rawEnv)
+		} else if parseFormBool(r.FormValue("clear_env")) {
+			envMap = make(map[string]string)
 		}
 	} else {
 		for k, vals := range r.PostForm {
@@ -626,6 +863,58 @@ func openFirstMultipartFile(r *http.Request, fieldNames ...string) (io.ReadClose
 
 type multipartFileHeaderAlias struct {
 	Filename string
+}
+
+func resolveLANHost(host *core.Host, r *http.Request) string {
+	if host != nil {
+		if h := formatLANHost(host.Hostname); h != "" {
+			return h
+		}
+	}
+	if r != nil && strings.TrimSpace(r.Host) != "" {
+		reqHost := r.Host
+		if parsed, _, err := net.SplitHostPort(reqHost); err == nil {
+			reqHost = parsed
+		}
+		reqHost = strings.Trim(strings.TrimSpace(reqHost), "[]")
+		if reqHost != "" && !strings.EqualFold(reqHost, "localhost") && reqHost != "127.0.0.1" && reqHost != "::1" && reqHost != "0.0.0.0" {
+			return reqHost
+		}
+	}
+	if hn, err := os.Hostname(); err == nil {
+		if h := formatLANHost(hn); h != "" {
+			return h
+		}
+	}
+	return firstLANIPv4()
+}
+
+func formatLANHost(raw string) string {
+	h := strings.TrimSpace(strings.TrimSuffix(raw, "."))
+	if h == "" || strings.EqualFold(h, "localhost") || h == "127.0.0.1" || h == "::1" || h == "0.0.0.0" {
+		return ""
+	}
+	if strings.Contains(h, ".") {
+		return h
+	}
+	return strings.ToLower(h) + ".local"
+}
+
+func firstLANIPv4() string {
+	addrs, err := net.InterfaceAddrs()
+	if err != nil {
+		return ""
+	}
+	for _, addr := range addrs {
+		ipNet, ok := addr.(*net.IPNet)
+		if !ok || ipNet.IP == nil || ipNet.IP.IsLoopback() {
+			continue
+		}
+		if ip4 := ipNet.IP.To4(); ip4 != nil && !ip4.IsLinkLocalUnicast() {
+			return ip4.String()
+		}
+	}
+	return ""
 }
 
 func parseFormBool(v string) bool {

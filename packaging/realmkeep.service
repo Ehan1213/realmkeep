@@ -1,0 +1,24 @@
+[Unit]
+Description=Realmkeep Game Server Appliance Daemon
+Documentation=https://github.com/Ehan1213/realmkeep
+After=network-online.target docker.service
+Wants=network-online.target
+Requires=docker.service
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/realmkeep serve --data-dir /srv/realmkeep --db /srv/realmkeep/realmkeep.db --listen 0.0.0.0:8080
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=30
+LimitNOFILE=1048576
+
+# Hardening (compatible with Docker socket & host firewall/self-update operations)
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=/srv/realmkeep /var/lib/realmkeep /etc/realmkeep /usr/local/bin
+
+[Install]
+WantedBy=multi-user.target

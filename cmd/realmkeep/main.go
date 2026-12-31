@@ -28,12 +28,15 @@ import (
 	"github.com/Ehan1213/realmkeep/internal/discord"
 	"github.com/Ehan1213/realmkeep/internal/docker"
 	"github.com/Ehan1213/realmkeep/internal/doctor"
+	"github.com/Ehan1213/realmkeep/internal/mcp"
 	"github.com/Ehan1213/realmkeep/internal/profile"
 	"github.com/Ehan1213/realmkeep/internal/query"
 	"github.com/Ehan1213/realmkeep/internal/selfupdate"
 	"github.com/Ehan1213/realmkeep/internal/store"
 	"github.com/Ehan1213/realmkeep/internal/trace"
+	"github.com/Ehan1213/realmkeep/internal/tunnel"
 	"github.com/Ehan1213/realmkeep/internal/updates"
+	"github.com/Ehan1213/realmkeep/internal/usb"
 	"github.com/Ehan1213/realmkeep/internal/web"
 )
 
@@ -83,9 +86,13 @@ func runWithIO(args []string, stdout, stderr io.Writer) error {
 	case "import":
 		return runImport(args[1:], stdout, stderr)
 	case "iso":
-		return runISO(args[1:], stdout, stderr)
+		return runISO(args[1:], false, stdout, stderr)
+	case "usb":
+		return runISO(args[1:], true, stdout, stderr)
 	case "self-update":
 		return runSelfUpdate(args[1:], stdout, stderr)
+	case "reset-password":
+		return runResetPassword(args[1:], stdout, stderr)
 	case "version", "--version", "-v":
 		fmt.Fprintf(stdout, "realmkeep %s\n", version)
 		return nil
@@ -133,9 +140,13 @@ func runServe(args []string, stdout, stderr io.Writer) error {
 	}
 
 	fw := &doctor.UFWFirewall{}
+	pubIPFn := doctor.DefaultPublicIPFunc(nil)
+	portProbeFn := doctor.DefaultPortProbeFunc(pubIPFn)
 	doc := &doctor.Runner{
-		Firewall: fw,
-		Store:    st,
+		Firewall:      fw,
+		Store:         st,
+		PublicIPFunc:  pubIPFn,
+		PortProbeFunc: portProbeFn,
 	}
 
 	cat, err := catalog.NewRegistry()
@@ -154,11 +165,13 @@ func runServe(args []string, stdout, stderr io.Writer) error {
 	translator := diagnose.NewTranslator()
 
 	binPath, _ := os.Executable()
+	healthzURL := buildHealthzURL(cfg.ListenAddr)
 	updater := &selfupdate.Updater{
-		CurrentVersion: version,
-		BinaryPath:     binPath,
-		HealthzURL:     buildHealthzURL(cfg.ListenAddr),
-		RestartFunc:    buildRestartFunc(restartCmd),
+		CurrentVersion:     version,
+		BinaryPath:         binPath,
+		HealthzURL:         healthzURL,
+		RestartFunc:        buildRestartFunc(restartCmd),
+		DetachedHelperFunc: buildDetachedHelperFunc(healthzURL, restartCmd),
 	}
 
 	traceStore := trace.NewRingStore(1000, logger, cfg.DevMode)
@@ -184,6 +197,7 @@ func runServe(args []string, stdout, stderr io.Writer) error {
 	}
 
 	applyVerboseTracingSetting(ctx, svc, cfg.DevMode)
+	applyInstallConfigOnFirstBoot(ctx, svc, cfg.DataDir, logger)
 
 	if err := ansibleRunner.CleanupKeys(ctx); err != nil {
 		logger.Warn("ephemeral ssh key sweep failed on boot", "err", err)
@@ -223,11 +237,27 @@ func runServe(args []string, stdout, stderr io.Writer) error {
 	}
 	svc.StartWatchers(ctx)
 
+	playitMgr := tunnel.NewPlayitManager(cfg.DataDir, nil)
+	reconcilePlayitOnBoot(ctx, svc, playitMgr, logger)
+
+	mcpServer := mcp.NewServer(svc, mcp.ServerOptions{
+		Version:    version,
+		HostID:     cfg.HostID,
+		Catalog:    cat,
+		Translator: translator,
+	})
+	skillsMgr := mcp.NewSkillsManager(filepath.Join(cfg.DataDir, "skills"), version)
+
 	webDeps := web.WebDeps{
 		HostID:         cfg.HostID,
+		DevMode:        cfg.DevMode,
 		Profiler:       profiler,
 		Doctor:         doc,
 		Catalog:        cat,
+		Playit:         playitMgr,
+		MCP:            mcpServer,
+		Skills:         skillsMgr,
+		PortProbeFunc:  portProbeFn,
 		BotRestartFunc: discordMgr.reload,
 		BotStatusFunc:  discordMgr.botStatus,
 		SelfUpdateFunc: updater.Apply,
@@ -242,6 +272,10 @@ func runServe(args []string, stdout, stderr io.Writer) error {
 		"dev", cfg.DevMode,
 		"sim_mode", simBinary != "",
 	)
+
+	go func() {
+		_ = mcp.ReconcileSkillsAfterHealthz(ctx, svc, skillsMgr, healthzURL, logger)
+	}()
 
 	if err := srv.ListenAndServe(ctx); err != nil {
 		return fmt.Errorf("http server: %w", err)
@@ -265,6 +299,132 @@ func applyVerboseTracingSetting(ctx context.Context, svc *core.Service, defaultV
 		}
 	}
 	svc.SetVerboseTracing(defaultVerbose)
+}
+
+const settingInstallConfigApplied = "install_config.applied"
+
+func applyInstallConfigOnFirstBoot(ctx context.Context, svc *core.Service, dataDir string, logger *slog.Logger) {
+	paths := []string{"/etc/realmkeep/install-config.json"}
+	if strings.TrimSpace(dataDir) != "" {
+		paths = append(paths, filepath.Join(dataDir, "install-config.json"))
+	}
+	applyInstallConfigFromPaths(ctx, svc, paths, logger)
+}
+
+func applyInstallConfigFromPaths(ctx context.Context, svc *core.Service, paths []string, logger *slog.Logger) {
+	if svc == nil {
+		return
+	}
+	if applied, err := svc.GetSetting(ctx, settingInstallConfigApplied); err == nil && applied != nil && strings.EqualFold(strings.TrimSpace(applied.Value), "true") {
+		return
+	}
+
+	var (
+		raw        []byte
+		sourcePath string
+	)
+	for _, p := range paths {
+		if strings.TrimSpace(p) == "" {
+			continue
+		}
+		b, err := os.ReadFile(p)
+		if err == nil {
+			raw = b
+			sourcePath = p
+			break
+		}
+	}
+	if len(raw) == 0 {
+		return
+	}
+
+	var ic usb.InstallConfig
+	if err := json.Unmarshal(raw, &ic); err != nil {
+		if logger != nil {
+			logger.Warn("failed to parse install-config.json", "path", sourcePath, "err", err)
+		}
+		return
+	}
+	if err := ic.Validate(); err != nil {
+		if logger != nil {
+			logger.Warn("invalid install-config.json", "path", sourcePath, "err", err)
+		}
+		return
+	}
+
+	bootActor := core.Actor{Type: core.ActorSystem, ID: "daemon-boot"}
+	if ic.BackupScheduleEnabled != nil {
+		val := "false"
+		if *ic.BackupScheduleEnabled {
+			val = "true"
+		}
+		if err := svc.SetSetting(ctx, bootActor, core.Setting{
+			Key:   "backup.schedule_enabled",
+			Value: val,
+		}); err != nil && logger != nil {
+			logger.Warn("failed to seed backup.schedule_enabled from install-config.json", "err", err)
+		}
+	}
+
+	mcpMode := mcp.ModeReadOnly
+	if ic.MCPInstallMode == usb.MCPInstallOperator {
+		mcpMode = mcp.ModeOperator
+	}
+	skillsRequested := "false"
+	if ic.MCPInstallMode != "" && ic.MCPInstallMode != usb.MCPInstallNone {
+		skillsRequested = "true"
+	}
+
+	seedSettings := []core.Setting{
+		{Key: mcp.SettingEnabled, Value: "false"},
+		{Key: mcp.SettingMode, Value: mcpMode},
+		{Key: mcp.SettingSkillsRequested, Value: skillsRequested},
+		{Key: settingInstallConfigApplied, Value: "true"},
+	}
+	for _, st := range seedSettings {
+		if err := svc.SetSetting(ctx, bootActor, st); err != nil && logger != nil {
+			logger.Warn("failed to seed setting from install-config.json", "key", st.Key, "err", err)
+		}
+	}
+
+	details := map[string]any{
+		"source":           sourcePath,
+		"mcp_mode":         mcpMode,
+		"skills_requested": skillsRequested == "true",
+	}
+	if ic.BackupScheduleEnabled != nil {
+		details["backup_schedule_enabled"] = *ic.BackupScheduleEnabled
+	}
+	_ = svc.RecordAudit(ctx, bootActor, "", "", "install_config.applied", "settings", "install_config", "ok", "seeded first-boot settings from "+sourcePath, details)
+	if logger != nil {
+		logger.Info("applied first-boot install-config.json",
+			"path", sourcePath,
+			"mcp_mode", mcpMode,
+			"skills_requested", skillsRequested,
+		)
+	}
+}
+
+func reconcilePlayitOnBoot(ctx context.Context, svc *core.Service, playit web.PlayitController, logger *slog.Logger) {
+	if svc == nil || playit == nil {
+		return
+	}
+	stVal, err := svc.GetSetting(ctx, "network.playit_enabled")
+	if err != nil || stVal == nil || !strings.EqualFold(strings.TrimSpace(stVal.Value), "true") {
+		return
+	}
+	if playit.Status(ctx).Running {
+		return
+	}
+	if _, err := playit.Start(ctx); err != nil {
+		if logger != nil {
+			logger.Warn("playit.gg tunnel reconciliation failed on boot", "err", err)
+		}
+		return
+	}
+	if logger != nil {
+		logger.Info("reconciled playit.gg tunnel on boot")
+	}
 }
 
 type discordManager struct {
@@ -673,6 +833,47 @@ func buildRestartFunc(explicitCmd string) func(context.Context) error {
 	}
 }
 
+func buildDetachedHelperFunc(healthzURL, explicitRestartCmd string) func(context.Context, string, string) error {
+	return func(ctx context.Context, binaryPath, backupPath string) error {
+		helperArgs := []string{
+			"self-update",
+			"--apply-helper",
+			"--binary", binaryPath,
+			"--backup", backupPath,
+		}
+		if strings.TrimSpace(healthzURL) != "" {
+			helperArgs = append(helperArgs, "--healthz-url", healthzURL)
+		}
+		if cmdStr := resolveRestartCmd(explicitRestartCmd); cmdStr != "" {
+			helperArgs = append(helperArgs, "--restart-cmd", cmdStr)
+		}
+
+		// Under systemd, run in a transient scope/unit so restarting
+		// realmkeep.service does not SIGTERM the healthz/rollback helper.
+		if os.Geteuid() == 0 {
+			if _, err := os.Stat("/run/systemd/system"); err == nil {
+				if srPath, err := exec.LookPath("systemd-run"); err == nil {
+					unitName := fmt.Sprintf("realmkeep-selfupdate-%d", time.Now().UnixNano())
+					srArgs := append([]string{"--no-block", "--collect", "--unit=" + unitName, "--", binaryPath}, helperArgs...)
+					cmd := exec.CommandContext(ctx, srPath, srArgs...)
+					if out, err := cmd.CombinedOutput(); err != nil {
+						return fmt.Errorf("launch detached self-update unit: %w (%s)", err, strings.TrimSpace(string(out)))
+					}
+					return nil
+				}
+			}
+		}
+
+		cmd := exec.Command(binaryPath, helperArgs...)
+		cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+		if err := cmd.Start(); err != nil {
+			return fmt.Errorf("launch detached self-update helper: %w", err)
+		}
+		_ = cmd.Process.Release()
+		return nil
+	}
+}
+
 func buildHealthzURL(listenAddr string) string {
 	addr := strings.TrimSpace(listenAddr)
 	if addr == "" {
@@ -729,8 +930,10 @@ Commands:
   backup        Create, list, restore, or delete local backups
   export        Export declarative realmkeep.yaml (optionally age-encrypted)
   import        Import declarative realmkeep.yaml into the service
-  iso           Generate an Ubuntu Server LTS Autoinstall CIDATA seed ISO
-  self-update   Check for and apply verified binary self-updates
-  version       Print realmkeep version
+  usb           Build or download an unattended installer ISO and flash it to a USB drive
+  iso           Generate a CIDATA seed ISO or remaster a local Ubuntu ISO
+  self-update     Check for and apply verified binary self-updates
+  reset-password  Reset the Web UI admin password and invalidate existing sessions
+  version         Print realmkeep version
 `)
 }

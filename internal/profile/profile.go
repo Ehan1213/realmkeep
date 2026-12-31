@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"strings"
 
 	"github.com/Ehan1213/realmkeep/internal/core"
 )
@@ -37,10 +38,10 @@ func (f *FixtureProfiler) Profile(_ context.Context) (*core.HostProfile, error) 
 	return &cp, nil
 }
 
-// Recommend derives baseline storage paths and RAM headroom recommendations from a HostProfile.
-// Phase 1 expands this with native Linux lsblk inspection and per-game tuning rules.
+// Recommend derives storage paths, OS RAM reserve, and per-game resource caps using
+// the embedded game catalog manifests.
 func (f *FixtureProfiler) Recommend(p *core.HostProfile) (*core.ProfileRecommendation, error) {
-	return RecommendBaseline(p)
+	return recommendWithEmbeddedCatalog(p)
 }
 
 // RecommendBaseline computes initial storage and RAM reserve recommendations from a HostProfile.
@@ -63,15 +64,21 @@ func RecommendBaseline(p *core.HostProfile) (*core.ProfileRecommendation, error)
 	var notes []string
 
 	var fastMount, slowMount string
+	var fastSize, slowSize int64
 	for _, dev := range p.BlockDevices {
-		if dev.MountPoint == "" {
+		if !isUsableStorageMount(dev) {
 			continue
 		}
-		if !dev.Rotational && fastMount == "" {
-			fastMount = dev.MountPoint
-		}
-		if dev.Rotational && slowMount == "" {
-			slowMount = dev.MountPoint
+		if !dev.Rotational {
+			if fastMount == "" || dev.SizeBytes > fastSize {
+				fastMount = dev.MountPoint
+				fastSize = dev.SizeBytes
+			}
+		} else {
+			if slowMount == "" || dev.SizeBytes > slowSize {
+				slowMount = dev.MountPoint
+				slowSize = dev.SizeBytes
+			}
 		}
 	}
 	if fastMount != "" && fastMount != "/" {
@@ -92,4 +99,25 @@ func RecommendBaseline(p *core.HostProfile) (*core.ProfileRecommendation, error)
 		GameCaps:        map[string]core.GameResourceCap{},
 		Notes:           notes,
 	}, nil
+}
+
+func isUsableStorageMount(dev core.BlockDevice) bool {
+	mp := strings.TrimSpace(dev.MountPoint)
+	if mp == "" {
+		return false
+	}
+	if mp == "/boot" || strings.HasPrefix(mp, "/boot/") ||
+		strings.HasPrefix(mp, "/snap/") ||
+		strings.HasPrefix(mp, "/run/") ||
+		strings.HasPrefix(mp, "/sys/") ||
+		strings.HasPrefix(mp, "/proc/") ||
+		strings.HasPrefix(mp, "/dev/") ||
+		strings.HasPrefix(mp, "/cdrom") {
+		return false
+	}
+	switch strings.ToLower(strings.TrimSpace(dev.FSType)) {
+	case "vfat", "fat", "fat32", "msdos", "swap", "squashfs", "iso9660", "udf", "tmpfs", "devtmpfs":
+		return false
+	}
+	return true
 }

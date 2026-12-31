@@ -10,6 +10,7 @@ import (
 	"html/template"
 	"io/fs"
 	"net/http"
+	"net/url"
 	"strings"
 	"sync"
 	"syscall"
@@ -17,6 +18,8 @@ import (
 
 	"github.com/Ehan1213/realmkeep/internal/catalog"
 	"github.com/Ehan1213/realmkeep/internal/core"
+	"github.com/Ehan1213/realmkeep/internal/mcp"
+	"github.com/Ehan1213/realmkeep/internal/tunnel"
 )
 
 //go:embed assets/* templates/*
@@ -38,12 +41,29 @@ type BotStatus struct {
 	UpdatedAt       time.Time `json:"updated_at"`
 }
 
+// PlayitController manages the optional Playit.gg tunnel container.
+type PlayitController interface {
+	Start(ctx context.Context) (tunnel.PlayitStatus, error)
+	Stop(ctx context.Context) error
+	Status(ctx context.Context) tunnel.PlayitStatus
+}
+
+// SkillsController manages on-demand installation and status of the companion MCP skills pack.
+type SkillsController interface {
+	Install(ctx context.Context) (*mcp.SkillsInfo, error)
+	Status() mcp.SkillsInfo
+}
+
 // WebDeps holds optional adapters injected into the embedded Web UI server.
 type WebDeps struct {
 	HostID         string
+	DevMode        bool
 	Profiler       core.Profiler
 	Doctor         core.DoctorRunner
 	Catalog        core.CatalogProvider
+	Playit         PlayitController
+	MCP            http.Handler
+	Skills         SkillsController
 	PortProbeFunc  func(ctx context.Context, host string, port int, proto string) (bool, error)
 	BotRestartFunc func(ctx context.Context) error
 	BotStatusFunc  func() BotStatus
@@ -62,10 +82,11 @@ type Server struct {
 	templates map[string]*template.Template
 	assets    http.Handler
 
-	mu            sync.RWMutex
-	sessionSecret []byte
-	lastDoctor    *core.DoctorReport
-	provisionRuns map[string]*provisionStream
+	mu              sync.RWMutex
+	sessionSecret   []byte
+	lastDoctor      *core.DoctorReport
+	provisionRuns   map[string]*provisionStream
+	pendingMCPToken string
 }
 
 // NewServer creates the embedded HTTP server bound to addr.
@@ -83,6 +104,13 @@ func NewServerWithDeps(addr, version string, svc *core.Service, deps WebDeps) *S
 	if deps.EventTickEvery <= 0 {
 		deps.EventTickEvery = 2 * time.Second
 	}
+	if deps.MCP == nil && svc != nil {
+		deps.MCP = mcp.NewServer(svc, mcp.ServerOptions{
+			Version: version,
+			HostID:  deps.HostID,
+			Catalog: deps.Catalog,
+		})
+	}
 
 	assetsSub, _ := fs.Sub(embeddedFS, "assets")
 	s := &Server{
@@ -96,8 +124,74 @@ func NewServerWithDeps(addr, version string, svc *core.Service, deps WebDeps) *S
 		provisionRuns: make(map[string]*provisionStream),
 	}
 	s.routes()
-	s.handler = s.withAuth(s.mux)
+	webHandler := s.withCSRF(s.withAuth(s.mux))
+	s.handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/mcp" {
+			s.handleMCP(w, r)
+			return
+		}
+		webHandler.ServeHTTP(w, r)
+	})
 	return s
+}
+
+var templateFuncs = template.FuncMap{
+	"formatGiB": func(bytes int64) string {
+		if bytes <= 0 {
+			return "0.0 GiB"
+		}
+		gib := float64(bytes) / (1024 * 1024 * 1024)
+		if gib >= 1024 {
+			return fmt.Sprintf("%.2f TiB", gib/1024)
+		}
+		return fmt.Sprintf("%.1f GiB", gib)
+	},
+	"formatMB":    formatMBHuman,
+	"formatBytes": formatBytesHuman,
+	"memValue": func(mb int64) string {
+		v, _ := splitMemoryInput(mb)
+		return v
+	},
+	"memUnit": func(mb int64) string {
+		_, u := splitMemoryInput(mb)
+		return u
+	},
+}
+
+func (s *Server) withCSRF(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete:
+			if secFetch := strings.ToLower(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site"))); secFetch != "" {
+				switch secFetch {
+				case "same-origin", "same-site", "none":
+				default:
+					rejectCSRF(w, r, "cross-site request blocked")
+					return
+				}
+			}
+			if origin := strings.TrimSpace(r.Header.Get("Origin")); origin != "" {
+				if strings.EqualFold(origin, "null") {
+					rejectCSRF(w, r, "cross-origin request blocked")
+					return
+				}
+				u, err := url.Parse(origin)
+				if err != nil || u.Host == "" || !strings.EqualFold(u.Host, r.Host) {
+					rejectCSRF(w, r, "cross-origin request blocked")
+					return
+				}
+			}
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func rejectCSRF(w http.ResponseWriter, r *http.Request, msg string) {
+	if wantsJSON(r) {
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": msg})
+		return
+	}
+	http.Error(w, msg, http.StatusForbidden)
 }
 
 func mustParseTemplates() map[string]*template.Template {
@@ -114,7 +208,7 @@ func mustParseTemplates() map[string]*template.Template {
 	}
 	out := make(map[string]*template.Template, len(pages))
 	for _, p := range pages {
-		tmpl, err := template.ParseFS(embeddedFS, "templates/layout.html", "templates/"+p)
+		tmpl, err := template.New("layout.html").Funcs(templateFuncs).ParseFS(embeddedFS, "templates/layout.html", "templates/"+p)
 		if err != nil {
 			panic(fmt.Sprintf("parse web template %s: %v", p, err))
 		}
@@ -143,6 +237,7 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("GET /instances/new", s.handleInstanceNewGet)
 	s.mux.HandleFunc("POST /instances", s.handleInstanceCreatePost)
 	s.mux.HandleFunc("GET /instances/{id}", s.handleInstanceDetail)
+	s.mux.HandleFunc("POST /instances/{id}/resources", s.handleInstanceResources)
 	s.mux.HandleFunc("POST /instances/{id}/config", s.handleInstanceConfigPost)
 	s.mux.HandleFunc("GET /instances/{id}/logs", s.handleInstanceLogsSSE)
 	s.mux.HandleFunc("POST /instances/{id}/import-world", s.handleInstanceImportWorldPost)
@@ -166,9 +261,14 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("POST /network/probe", s.handleNetworkProbePost)
 	s.mux.HandleFunc("POST /network/provision", s.handleNetworkProvisionPost)
 	s.mux.HandleFunc("GET /network/provision/stream", s.handleSetupProvisionStream)
+	s.mux.HandleFunc("POST /network/playit", s.handleNetworkPlayitPost)
+	s.mux.HandleFunc("POST /network/tailscale", s.handleNetworkTailscalePost)
 
 	s.mux.HandleFunc("GET /settings", s.handleSettingsGet)
 	s.mux.HandleFunc("POST /settings", s.handleSettingsPost)
+	s.mux.HandleFunc("POST /settings/mcp", s.handleSettingsMCPPost)
+	s.mux.HandleFunc("POST /settings/mcp/token", s.handleSettingsMCPTokenPost)
+	s.mux.HandleFunc("POST /settings/mcp/skills", s.handleSettingsMCPSkillsPost)
 	s.mux.HandleFunc("POST /settings/export", s.handleSettingsExportPost)
 	s.mux.HandleFunc("POST /settings/import", s.handleSettingsImportPost)
 	s.mux.HandleFunc("POST /settings/self-update", s.handleSettingsSelfUpdatePost)
@@ -182,6 +282,14 @@ func (s *Server) routes() {
 // Handler returns the root http.Handler for testing or embedding.
 func (s *Server) Handler() http.Handler {
 	return s.handler
+}
+
+func (s *Server) handleMCP(w http.ResponseWriter, r *http.Request) {
+	if s.deps.MCP == nil {
+		http.NotFound(w, r)
+		return
+	}
+	s.deps.MCP.ServeHTTP(w, r)
 }
 
 func (s *Server) handleHealthz(w http.ResponseWriter, _ *http.Request) {

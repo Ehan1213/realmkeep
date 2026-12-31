@@ -15,6 +15,7 @@ coverage.html
 
 # Local dev runtime state
 /.dev-data/
+/.dev-qemu/
 *.db
 *.db-shm
 *.db-wal

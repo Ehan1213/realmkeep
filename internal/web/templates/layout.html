@@ -28,10 +28,16 @@
   </header>
   <main class="container">
     {{if .FlashError}}
-    <div class="alert bad"><strong>Error:</strong> {{.FlashError}}</div>
+    <div class="alert bad alert-dismissible" role="alert">
+      <span><strong>Error:</strong> {{.FlashError}}</span>
+      <button type="button" class="alert-dismiss" data-dismiss-alert aria-label="Dismiss">&times;</button>
+    </div>
     {{end}}
     {{if .FlashSuccess}}
-    <div class="alert ok">{{.FlashSuccess}}</div>
+    <div class="alert ok alert-dismissible" role="status" data-auto-dismiss="true">
+      <span>{{.FlashSuccess}}</span>
+      <button type="button" class="alert-dismiss" data-dismiss-alert aria-label="Dismiss">&times;</button>
+    </div>
     {{end}}
     {{block "content" .}}{{end}}
   </main>

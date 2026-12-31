@@ -2,7 +2,7 @@
 {{define "content"}}
 <div class="card">
   <h2>Deploy Game Server</h2>
-  <p class="muted">Select a game from the catalog and configure 80/20 settings.</p>
+  <p class="muted">Select a game from the catalog and configure its settings.</p>
 
   <div class="btn-row" style="margin-bottom:1rem;">
     {{range .Games}}
@@ -28,29 +28,74 @@
         <label for="display_name">Display Name</label>
         <input id="display_name" name="display_name" type="text" value="{{.SelectedGame.Name}}" required>
       </div>
-      <div class="field">
-        <label for="ram_reservation_mb">RAM Reservation (MB)</label>
-        <input id="ram_reservation_mb" name="ram_reservation_mb" type="number" value="{{.RAMReservationMB}}">
-      </div>
-      <div class="field">
-        <label for="ram_limit_mb">RAM Limit (MB)</label>
-        <input id="ram_limit_mb" name="ram_limit_mb" type="number" value="{{.RAMLimitMB}}">
-      </div>
-      <div class="field">
-        <label for="cpu_limit">CPU Limit (cores)</label>
-        <input id="cpu_limit" name="cpu_limit" type="text" value="{{.CPULimit}}">
+      <div class="field" data-memory-control data-usable-ram-mb="{{.HostUsableRAMMB}}">
+        <label for="memory_value">Memory</label>
+        <div class="input-unit-group">
+          <input id="memory_value" name="memory_value" type="number" step="any" min="0.1" value="{{.MemoryValue}}" required>
+          <select id="memory_unit" name="memory_unit" aria-label="Memory unit">
+            <option value="GB" {{if eq .MemoryUnit "GB"}}selected{{end}}>GB</option>
+            <option value="MB" {{if eq .MemoryUnit "MB"}}selected{{end}}>MB</option>
+          </select>
+        </div>
+        <div class="preset-row">
+          <button type="button" class="preset-chip" data-mem-preset="2" data-mem-unit="GB">2 GB</button>
+          <button type="button" class="preset-chip" data-mem-preset="4" data-mem-unit="GB">4 GB</button>
+          <button type="button" class="preset-chip" data-mem-preset="8" data-mem-unit="GB">8 GB</button>
+          <button type="button" class="preset-chip" data-mem-preset="16" data-mem-unit="GB">16 GB</button>
+          {{if gt .SelectedGame.RAMFormula.RecommendedMB 0}}
+          <button type="button" class="preset-chip recommended" data-mem-preset="{{memValue .SelectedGame.RAMFormula.RecommendedMB}}" data-mem-unit="{{memUnit .SelectedGame.RAMFormula.RecommendedMB}}">Recommended ({{formatMB .SelectedGame.RAMFormula.RecommendedMB}})</button>
+          {{end}}
+        </div>
+        {{if gt .HostUsableRAMMB 0}}
+        <span class="help">Usable host RAM: {{formatMB .HostUsableRAMMB}}</span>
+        {{end}}
+        <span class="help" data-mem-warning hidden style="color:var(--warn);"></span>
       </div>
       <div class="field">
         <label for="idle_timeout_min">Idle Auto-Stop (minutes, 0 = disabled)</label>
-        <input id="idle_timeout_min" name="idle_timeout_min" type="number" value="0">
+        <input id="idle_timeout_min" name="idle_timeout_min" type="number" min="0" value="0">
       </div>
     </div>
 
+    <details style="margin-bottom:1rem;">
+      <summary style="cursor:pointer; font-weight:600; margin-bottom:0.75rem;">Advanced Resource Overrides</summary>
+      <div class="grid">
+        <div class="field">
+          <label for="ram_reservation_value">RAM Reservation Override</label>
+          <div class="input-unit-group">
+            <input id="ram_reservation_value" name="ram_reservation_value" type="number" step="any" min="0.1" placeholder="{{.RAMResValue}}">
+            <select id="ram_reservation_unit" name="ram_reservation_unit" aria-label="RAM reservation unit">
+              <option value="GB" {{if eq .RAMResUnit "GB"}}selected{{end}}>GB</option>
+              <option value="MB" {{if eq .RAMResUnit "MB"}}selected{{end}}>MB</option>
+            </select>
+          </div>
+          <span class="help">Leave blank to match Memory above (default {{formatMB .RAMReservationMB}}).</span>
+        </div>
+        <div class="field">
+          <label for="ram_limit_value">RAM Limit Override</label>
+          <div class="input-unit-group">
+            <input id="ram_limit_value" name="ram_limit_value" type="number" step="any" min="0.1" placeholder="{{.RAMLimValue}}">
+            <select id="ram_limit_unit" name="ram_limit_unit" aria-label="RAM limit unit">
+              <option value="GB" {{if eq .RAMLimUnit "GB"}}selected{{end}}>GB</option>
+              <option value="MB" {{if eq .RAMLimUnit "MB"}}selected{{end}}>MB</option>
+            </select>
+          </div>
+          <span class="help">Leave blank to match Memory above (default {{formatMB .RAMLimitMB}}).</span>
+        </div>
+        <div class="field">
+          <label for="cpu_limit">CPU Limit (cores)</label>
+          <input id="cpu_limit" name="cpu_limit" type="number" step="any" min="0" value="{{.CPULimit}}">
+          <span class="help">Maximum CPU cores allocated (0 = unlimited).</span>
+        </div>
+      </div>
+    </details>
+
     <div class="field">
-      <label><input type="checkbox" name="auto_start" value="true"> Auto-start on host boot</label>
-      <label><input type="checkbox" name="start_after_deploy" value="true"> Start server immediately after deploy</label>
+      <label><input type="checkbox" name="auto_start" value="true" checked> Auto-start on host boot</label>
+      <label><input type="checkbox" name="start_after_deploy" value="true" checked> Start server immediately after deploy</label>
     </div>
 
+    {{if .SelectedGame.Ports}}
     <h3>Ports</h3>
     <div class="grid">
       {{range .SelectedGame.Ports}}
@@ -61,13 +106,14 @@
       </div>
       {{end}}
     </div>
+    {{end}}
 
     <h3>Configuration</h3>
     {{range .BasicFields}}
     <div class="field">
       <label for="cfg_{{.Key}}">{{.Label}}{{if .Required}} *{{end}}</label>
       {{if eq .Type "enum"}}
-      <select id="cfg_{{.Key}}" name="cfg_{{.Key}}">
+      <select id="cfg_{{.Key}}" name="cfg_{{.Key}}" {{if .Required}}required{{end}}>
         {{$def := .Default}}
         {{range .Options}}
         <option value="{{.}}" {{if eq . $def}}selected{{end}}>{{.}}</option>
@@ -78,6 +124,8 @@
         <option value="true" {{if or (eq .Default "true") (eq .Default "TRUE")}}selected{{end}}>true</option>
         <option value="false" {{if or (eq .Default "false") (eq .Default "FALSE")}}selected{{end}}>false</option>
       </select>
+      {{else if eq .Type "int"}}
+      <input id="cfg_{{.Key}}" name="cfg_{{.Key}}" type="number" value="{{.Default}}" {{if .Required}}required{{end}}>
       {{else if eq .Type "password"}}
       <input id="cfg_{{.Key}}" name="cfg_{{.Key}}" type="password" value="{{.Default}}" {{if .Required}}required{{end}}>
       {{else}}
@@ -92,8 +140,26 @@
       <summary style="cursor:pointer; font-weight:600; margin-bottom:0.75rem;">Advanced Settings</summary>
       {{range .AdvancedFields}}
       <div class="field">
-        <label for="cfg_{{.Key}}">{{.Label}}</label>
-        <input id="cfg_{{.Key}}" name="cfg_{{.Key}}" type="{{if eq .Type "password"}}password{{else}}text{{end}}" value="{{.Default}}">
+        <label for="cfg_{{.Key}}">{{.Label}}{{if .Required}} *{{end}}</label>
+        {{if eq .Type "enum"}}
+        <select id="cfg_{{.Key}}" name="cfg_{{.Key}}" {{if .Required}}required{{end}}>
+          {{$def := .Default}}
+          {{range .Options}}
+          <option value="{{.}}" {{if eq . $def}}selected{{end}}>{{.}}</option>
+          {{end}}
+        </select>
+        {{else if eq .Type "bool"}}
+        <select id="cfg_{{.Key}}" name="cfg_{{.Key}}">
+          <option value="true" {{if or (eq .Default "true") (eq .Default "TRUE")}}selected{{end}}>true</option>
+          <option value="false" {{if or (eq .Default "false") (eq .Default "FALSE")}}selected{{end}}>false</option>
+        </select>
+        {{else if eq .Type "int"}}
+        <input id="cfg_{{.Key}}" name="cfg_{{.Key}}" type="number" value="{{.Default}}" {{if .Required}}required{{end}}>
+        {{else if eq .Type "password"}}
+        <input id="cfg_{{.Key}}" name="cfg_{{.Key}}" type="password" value="{{.Default}}" {{if .Required}}required{{end}}>
+        {{else}}
+        <input id="cfg_{{.Key}}" name="cfg_{{.Key}}" type="text" value="{{.Default}}" {{if .Required}}required{{end}}>
+        {{end}}
         {{if .Help}}<span class="help">{{.Help}}</span>{{end}}
       </div>
       {{end}}

@@ -29,7 +29,7 @@
   {{if not .Backups}}
   <p class="muted">No backups found.</p>
   {{else}}
-  <table>
+  <table class="stack">
     <thead>
       <tr>
         <th>Instance</th>
@@ -43,18 +43,18 @@
     <tbody>
       {{range .Backups}}
       <tr>
-        <td><a href="/instances/{{.Backup.InstanceID}}">{{.InstanceSlug}}</a></td>
-        <td><span class="badge">{{.Backup.Kind}}</span> {{if .Backup.Tag}}<span class="mono">{{.Backup.Tag}}</span>{{end}}</td>
-        <td class="mono">{{.Backup.SizeBytes}} B</td>
-        <td class="mono">{{.Backup.CreatedAt.Format "2006-01-02 15:04:05"}}</td>
-        <td><span class="badge ok">{{.Backup.Status}}</span></td>
-        <td>
+        <td class="stack-title"><a href="/instances/{{.Backup.InstanceID}}">{{.InstanceSlug}}</a></td>
+        <td data-label="Kind / Tag"><span class="badge">{{.Backup.Kind}}</span> {{if .Backup.Tag}}<span class="mono">{{.Backup.Tag}}</span>{{end}}</td>
+        <td data-label="Size" class="mono">{{formatBytes .Backup.SizeBytes}}</td>
+        <td data-label="Created" class="mono">{{.Backup.CreatedAt.Format "2006-01-02 15:04:05"}}</td>
+        <td data-label="Status"><span class="badge ok">{{.Backup.Status}}</span></td>
+        <td data-label="Actions">
           <div class="btn-row" style="margin-top:0;">
             <a class="btn sm" href="/backups/{{.Backup.ID}}/download">Download .tar.zst</a>
-            <form class="inline" method="post" action="/backups/{{.Backup.ID}}/restore">
+            <form class="inline" method="post" action="/backups/{{.Backup.ID}}/restore" data-confirm="Restore this backup? Current world data will be replaced.">
               <button class="btn sm primary" type="submit">Restore</button>
             </form>
-            <form class="inline" method="post" action="/backups/{{.Backup.ID}}/delete">
+            <form class="inline" method="post" action="/backups/{{.Backup.ID}}/delete" data-confirm="Permanently delete this backup archive?">
               <button class="btn sm danger" type="submit">Delete</button>
             </form>
           </div>

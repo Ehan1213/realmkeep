@@ -51,9 +51,10 @@ config_schema:
   - key: MEMORY
     label: JVM Heap Memory
     type: string
-    default: 3G
-    help: JVM heap limit passed to itzg/minecraft-server (e.g. 3G; leave ~25% headroom below container RAM limit).
+    default: "auto"
+    help: "Leave as 'auto' to derive JVM heap automatically from container Memory (reserving overhead for the JVM), or specify a custom value like 4G."
     env_var: MEMORY
+    advanced: true
   - key: ENABLE_AUTOPAUSE
     label: Enable Autopause
     type: bool

@@ -4,10 +4,12 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -20,9 +22,13 @@ import (
 	"github.com/Ehan1213/realmkeep/internal/core"
 	"github.com/Ehan1213/realmkeep/internal/discord"
 	"github.com/Ehan1213/realmkeep/internal/docker"
+	"github.com/Ehan1213/realmkeep/internal/mcp"
 	"github.com/Ehan1213/realmkeep/internal/store"
 	"github.com/Ehan1213/realmkeep/internal/trace"
+	"github.com/Ehan1213/realmkeep/internal/tunnel"
+	"github.com/Ehan1213/realmkeep/internal/usb"
 	"github.com/bwmarrin/discordgo"
+	"golang.org/x/crypto/bcrypt"
 )
 
 func TestCLIVersionAndHelp(t *testing.T) {
@@ -168,6 +174,65 @@ func TestCLIISOGeneration(t *testing.T) {
 	}
 	if !bytes.Contains(raw, []byte("#cloud-config")) {
 		t.Fatalf("ISO missing rendered user-data header")
+	}
+}
+
+func TestCLIISOInstallConfigFlagsAndValidation(t *testing.T) {
+	tmpDir := t.TempDir()
+	isoPath := filepath.Join(tmpDir, "seed-cfg.iso")
+
+	// 1. Valid flags produce a CIDATA ISO containing the rendered install config fields.
+	var out, errBuf bytes.Buffer
+	err := runWithIO([]string{
+		"iso",
+		"--out", isoPath,
+		"--hostname", "my-realm",
+		"--storage-mode", "hdd_only",
+		"--mcp-mode", "operator",
+		"--daily-backups=false",
+	}, &out, &errBuf)
+	if err != nil {
+		t.Fatalf("iso with install-config flags failed: %v (stderr=%s)", err, errBuf.String())
+	}
+	raw, err := os.ReadFile(isoPath)
+	if err != nil {
+		t.Fatalf("read generated iso: %v", err)
+	}
+	backupsOff := false
+	wantJSON, err := json.Marshal(usb.InstallConfig{
+		Hostname:              "my-realm",
+		StorageMode:           usb.StorageHDDOnly,
+		MCPInstallMode:        usb.MCPInstallOperator,
+		BackupScheduleEnabled: &backupsOff,
+	})
+	if err != nil {
+		t.Fatalf("marshal expected install config: %v", err)
+	}
+	wantB64 := base64.StdEncoding.EncodeToString(wantJSON)
+	for _, want := range []string{
+		"local-hostname: my-realm",
+		wantB64,
+	} {
+		if !bytes.Contains(raw, []byte(want)) {
+			t.Fatalf("ISO missing expected install config snippet %q", want)
+		}
+	}
+	if bytes.Contains(raw, []byte("ssd: true")) {
+		t.Fatal("expected hdd_only ISO to omit storage layout ssd: true match")
+	}
+
+	// 2. Invalid --storage-mode, --mcp-mode, and --hostname fail validation.
+	cases := [][]string{
+		{"iso", "--out", filepath.Join(tmpDir, "bad1.iso"), "--storage-mode", "nvme_magic"},
+		{"iso", "--out", filepath.Join(tmpDir, "bad2.iso"), "--mcp-mode", "admin"},
+		{"iso", "--out", filepath.Join(tmpDir, "bad3.iso"), "--hostname", "-bad-host"},
+	}
+	for _, args := range cases {
+		out.Reset()
+		errBuf.Reset()
+		if err := runWithIO(args, &out, &errBuf); err == nil {
+			t.Fatalf("expected validation error for args %v", args)
+		}
 	}
 }
 
@@ -705,5 +770,304 @@ func TestVerboseTracingBootSettingAndDiscordManagerFallback(t *testing.T) {
 	}
 	if !strings.Contains(logBuf.String(), "discord bot configured from .env.local/env (dev mode)") {
 		t.Fatalf("expected dev mode env fallback log message, got:\n%s", logBuf.String())
+	}
+}
+
+func TestCLIResetPassword(t *testing.T) {
+	tmpDir := t.TempDir()
+	dbPath := filepath.Join(tmpDir, "realmkeep.db")
+
+	ctx := context.Background()
+	st, err := store.Open(ctx, dbPath)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	oldHash, err := bcrypt.GenerateFromPassword([]byte("old-pass-123"), bcrypt.MinCost)
+	if err != nil {
+		t.Fatalf("bcrypt: %v", err)
+	}
+	if err := st.SetSetting(ctx, core.Setting{Key: "auth.admin_password_hash", Value: string(oldHash)}); err != nil {
+		t.Fatalf("seed password: %v", err)
+	}
+	if err := st.SetSetting(ctx, core.Setting{Key: "auth.token_version", Value: "3"}); err != nil {
+		t.Fatalf("seed token_version: %v", err)
+	}
+	_ = st.Close()
+
+	var out, errBuf bytes.Buffer
+	if err := runWithIO([]string{"reset-password", "--db", dbPath, "--password", "new-secret-456"}, &out, &errBuf); err != nil {
+		t.Fatalf("reset-password failed: %v (stderr=%s)", err, errBuf.String())
+	}
+	if !strings.Contains(out.String(), "token version 4") {
+		t.Fatalf("expected token version 4 in output, got: %q", out.String())
+	}
+
+	st2, err := store.Open(ctx, dbPath)
+	if err != nil {
+		t.Fatalf("reopen store: %v", err)
+	}
+	defer st2.Close()
+
+	passSetting, err := st2.GetSetting(ctx, "auth.admin_password_hash")
+	if err != nil || passSetting == nil {
+		t.Fatalf("get password hash: %v", err)
+	}
+	if err := bcrypt.CompareHashAndPassword([]byte(passSetting.Value), []byte("new-secret-456")); err != nil {
+		t.Fatalf("expected new password hash to match: %v", err)
+	}
+	if err := bcrypt.CompareHashAndPassword([]byte(passSetting.Value), []byte("old-pass-123")); err == nil {
+		t.Fatal("expected old password to no longer match")
+	}
+
+	verSetting, err := st2.GetSetting(ctx, "auth.token_version")
+	if err != nil || verSetting == nil || verSetting.Value != "4" {
+		t.Fatalf("expected auth.token_version=4, got %+v err=%v", verSetting, err)
+	}
+}
+
+type fakePlayitController struct {
+	status     tunnel.PlayitStatus
+	startErr   error
+	startCalls int
+	stopCalls  int
+}
+
+func (f *fakePlayitController) Start(_ context.Context) (tunnel.PlayitStatus, error) {
+	f.startCalls++
+	if f.startErr != nil {
+		return f.status, f.startErr
+	}
+	f.status.Running = true
+	return f.status, nil
+}
+
+func (f *fakePlayitController) Stop(_ context.Context) error {
+	f.stopCalls++
+	f.status.Running = false
+	return nil
+}
+
+func (f *fakePlayitController) Status(_ context.Context) tunnel.PlayitStatus {
+	return f.status
+}
+
+func TestReconcilePlayitOnBoot(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(ctx, ":memory:")
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+
+	svc, err := core.NewService(core.Dependencies{Store: st})
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+
+	var logBuf bytes.Buffer
+	logger := slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelInfo}))
+	actor := core.Actor{Type: core.ActorSystem, ID: "test"}
+
+	// 1. Unset network.playit_enabled -> Start is NOT called.
+	playit := &fakePlayitController{}
+	reconcilePlayitOnBoot(ctx, svc, playit, logger)
+	if playit.startCalls != 0 {
+		t.Fatalf("expected 0 Start calls when setting is unset, got %d", playit.startCalls)
+	}
+
+	// 2. network.playit_enabled == "false" -> Start is NOT called.
+	if err := svc.SetSetting(ctx, actor, core.Setting{Key: "network.playit_enabled", Value: "false"}); err != nil {
+		t.Fatalf("SetSetting false: %v", err)
+	}
+	reconcilePlayitOnBoot(ctx, svc, playit, logger)
+	if playit.startCalls != 0 {
+		t.Fatalf("expected 0 Start calls when setting is false, got %d", playit.startCalls)
+	}
+
+	// 3. network.playit_enabled == "true" and Status().Running == true -> Start is NOT called.
+	if err := svc.SetSetting(ctx, actor, core.Setting{Key: "network.playit_enabled", Value: "true"}); err != nil {
+		t.Fatalf("SetSetting true: %v", err)
+	}
+	playitRunning := &fakePlayitController{status: tunnel.PlayitStatus{Running: true}}
+	reconcilePlayitOnBoot(ctx, svc, playitRunning, logger)
+	if playitRunning.startCalls != 0 {
+		t.Fatalf("expected 0 Start calls when already running, got %d", playitRunning.startCalls)
+	}
+
+	// 4. network.playit_enabled == "true" and Status().Running == false -> Start IS called once.
+	playitStopped := &fakePlayitController{status: tunnel.PlayitStatus{Running: false}}
+	reconcilePlayitOnBoot(ctx, svc, playitStopped, logger)
+	if playitStopped.startCalls != 1 {
+		t.Fatalf("expected 1 Start call when enabled and stopped, got %d", playitStopped.startCalls)
+	}
+	if !strings.Contains(logBuf.String(), "reconciled playit.gg tunnel on boot") {
+		t.Fatalf("expected boot reconciliation info log, got:\n%s", logBuf.String())
+	}
+
+	// 5. Error on Start logs a warning without panicking.
+	logBuf.Reset()
+	playitFail := &fakePlayitController{startErr: errors.New("docker unavailable")}
+	reconcilePlayitOnBoot(ctx, svc, playitFail, logger)
+	if playitFail.startCalls != 1 {
+		t.Fatalf("expected 1 Start call on failure case, got %d", playitFail.startCalls)
+	}
+	if !strings.Contains(logBuf.String(), "playit.gg tunnel reconciliation failed on boot") {
+		t.Fatalf("expected warning log on Start failure, got:\n%s", logBuf.String())
+	}
+}
+
+func TestApplyInstallConfigOnFirstBoot(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(ctx, ":memory:")
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+
+	svc, err := core.NewService(core.Dependencies{Store: st})
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+
+	var logBuf bytes.Buffer
+	logger := slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelInfo}))
+
+	tmpDir := t.TempDir()
+	cfgPath := filepath.Join(tmpDir, "install-config.json")
+	backupOff := false
+	ic := usb.InstallConfig{
+		Hostname:              "gamebox",
+		StorageMode:           usb.StorageHDDOnly,
+		MCPInstallMode:        usb.MCPInstallOperator,
+		BackupScheduleEnabled: &backupOff,
+	}
+	raw, err := json.Marshal(ic)
+	if err != nil {
+		t.Fatalf("marshal install-config: %v", err)
+	}
+	if err := os.WriteFile(cfgPath, raw, 0o600); err != nil {
+		t.Fatalf("write install-config: %v", err)
+	}
+
+	// 1. First boot applies settings from install-config.json and writes audit entry.
+	applyInstallConfigFromPaths(ctx, svc, []string{cfgPath}, logger)
+
+	checkSetting := func(key, want string) {
+		t.Helper()
+		got, err := svc.GetSetting(ctx, key)
+		if err != nil || got == nil || got.Value != want {
+			t.Fatalf("setting %q: got %+v (err=%v), want %q", key, got, err, want)
+		}
+	}
+	checkSetting("backup.schedule_enabled", "false")
+	checkSetting(mcp.SettingEnabled, "false")
+	checkSetting(mcp.SettingMode, mcp.ModeOperator)
+	checkSetting(mcp.SettingSkillsRequested, "true")
+	checkSetting(settingInstallConfigApplied, "true")
+
+	audits, err := st.ListAudit(ctx, 20)
+	if err != nil {
+		t.Fatalf("ListAudit: %v", err)
+	}
+	foundAudit := false
+	for _, a := range audits {
+		if a.Action == "install_config.applied" && a.ActorType == core.ActorSystem && a.ActorID == "daemon-boot" {
+			foundAudit = true
+			break
+		}
+	}
+	if !foundAudit {
+		t.Fatalf("expected install_config.applied audit entry, got %+v", audits)
+	}
+
+	// 2. Admin edits settings in /settings; second boot must NOT overwrite them.
+	admin := core.Actor{Type: core.ActorWeb, ID: "admin"}
+	for _, s := range []core.Setting{
+		{Key: "backup.schedule_enabled", Value: "true"},
+		{Key: mcp.SettingEnabled, Value: "true"},
+		{Key: mcp.SettingMode, Value: mcp.ModeReadOnly},
+	} {
+		if err := svc.SetSetting(ctx, admin, s); err != nil {
+			t.Fatalf("SetSetting %s: %v", s.Key, err)
+		}
+	}
+
+	applyInstallConfigFromPaths(ctx, svc, []string{cfgPath}, logger)
+	checkSetting("backup.schedule_enabled", "true")
+	checkSetting(mcp.SettingEnabled, "true")
+	checkSetting(mcp.SettingMode, mcp.ModeReadOnly)
+
+	// 3. Separate fresh DB with mcp_install_mode="none" seeds skills_requested="false" and mode="readonly".
+	st2, err := store.Open(ctx, ":memory:")
+	if err != nil {
+		t.Fatalf("store.Open 2: %v", err)
+	}
+	defer st2.Close()
+	svc2, err := core.NewService(core.Dependencies{Store: st2})
+	if err != nil {
+		t.Fatalf("NewService 2: %v", err)
+	}
+	cfgNonePath := filepath.Join(tmpDir, "install-config-none.json")
+	backupOn := true
+	rawNone, _ := json.Marshal(usb.InstallConfig{
+		MCPInstallMode:        usb.MCPInstallNone,
+		BackupScheduleEnabled: &backupOn,
+	})
+	if err := os.WriteFile(cfgNonePath, rawNone, 0o600); err != nil {
+		t.Fatalf("write install-config-none: %v", err)
+	}
+	applyInstallConfigFromPaths(ctx, svc2, []string{cfgNonePath}, logger)
+	for k, want := range map[string]string{
+		"backup.schedule_enabled":   "true",
+		mcp.SettingEnabled:          "false",
+		mcp.SettingMode:             mcp.ModeReadOnly,
+		mcp.SettingSkillsRequested:  "false",
+		settingInstallConfigApplied: "true",
+	} {
+		got, err := svc2.GetSetting(ctx, k)
+		if err != nil || got == nil || got.Value != want {
+			t.Fatalf("fresh DB setting %q: got %+v (err=%v), want %q", k, got, err, want)
+		}
+	}
+}
+
+func TestParseUbuntu2404LiveServerISO(t *testing.T) {
+	sums := `
+abc123 *ubuntu-24.04.3-desktop-amd64.iso
+def456 *ubuntu-24.04.2-live-server-amd64.iso
+7890ab  ubuntu-24.04.3-live-server-amd64.iso
+deadbe *ubuntu-24.04.3-live-server-arm64.iso
+`
+	got, ok := parseUbuntu2404LiveServerISO(sums)
+	if !ok || got != "ubuntu-24.04.3-live-server-amd64.iso" {
+		t.Fatalf("parseUbuntu2404LiveServerISO() = (%q, %v), want (ubuntu-24.04.3-live-server-amd64.iso, true)", got, ok)
+	}
+
+	if _, ok := parseUbuntu2404LiveServerISO("abc123 *ubuntu-24.04.3-desktop-amd64.iso\n"); ok {
+		t.Fatal("expected false when no live-server amd64 ISO is present")
+	}
+
+	if _, ok := parseUbuntu2404LiveServerISO("abc123 *../ubuntu-24.04.3-live-server-amd64.iso\n"); ok {
+		t.Fatal("expected false for path traversal filename")
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/SHA256SUMS" {
+			_, _ = io.WriteString(w, "7890ab *ubuntu-24.04.4-live-server-amd64.iso\n")
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer srv.Close()
+
+	resolved := resolveLatestUbuntuISOURL(context.Background(), srv.URL+"/SHA256SUMS", srv.URL, defaultUbuntuISOURL, srv.Client())
+	want := srv.URL + "/ubuntu-24.04.4-live-server-amd64.iso"
+	if resolved != want {
+		t.Fatalf("resolveLatestUbuntuISOURL = %q, want %q", resolved, want)
+	}
+
+	fallback := resolveLatestUbuntuISOURL(context.Background(), srv.URL+"/missing", srv.URL, defaultUbuntuISOURL, srv.Client())
+	if fallback != defaultUbuntuISOURL {
+		t.Fatalf("expected fallback %q on 404, got %q", defaultUbuntuISOURL, fallback)
 	}
 }

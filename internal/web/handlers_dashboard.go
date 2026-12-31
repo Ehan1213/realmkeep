@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"sync"
 	"time"
 
 	"github.com/Ehan1213/realmkeep/internal/core"
@@ -24,6 +25,7 @@ type dashboardPageData struct {
 	HostProfile     *core.HostProfile
 	DoctorReport    *core.DoctorReport
 	Instances       []instanceCardView
+	CatalogGames    []core.GameManifest
 	RAMReservedMB   int64
 	RAMTotalMB      int64
 	UsableRAMMB     int64
@@ -54,40 +56,8 @@ func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request) {
 				data.HostProfile = &hp
 			}
 		}
-		if s.deps.Profiler != nil && host.RAMTotalMB > 0 {
-			if rec, recErr := s.deps.Profiler.Recommend(&core.HostProfile{
-				Hostname:    host.Hostname,
-				OSVersion:   host.OSVersion,
-				CPUModel:    host.CPUModel,
-				CPUCores:    host.CPUCores,
-				RAMTotalMB:  host.RAMTotalMB,
-				SwapTotalMB: host.SwapTotalMB,
-			}); recErr == nil && rec != nil {
-				data.UsableRAMMB = rec.UsableGameRAMMB
-			}
-		}
-		if data.UsableRAMMB == 0 && host.RAMTotalMB > 0 {
-			reserve := int64(2048)
-			if host.RAMTotalMB <= 8192 {
-				reserve = 1536
-			}
-			if host.RAMTotalMB > reserve {
-				data.UsableRAMMB = host.RAMTotalMB - reserve
-			}
-		}
-
-		if total, free, dErr := statDiskUsage(data.DataPath); dErr == nil && total > 0 {
-			usedPct := int(((float64(total) - float64(free)) / float64(total)) * 100.0)
-			if usedPct < 0 {
-				usedPct = 0
-			}
-			if usedPct > 100 {
-				usedPct = 100
-			}
-			data.DataDiskPercent = usedPct
-			data.DataDiskSummary = fmt.Sprintf("%d%% used (%d GiB free / %d GiB total)",
-				usedPct, free/(1024*1024*1024), total/(1024*1024*1024))
-		}
+		data.UsableRAMMB = s.resolveUsableRAMMB(host)
+		data.DataDiskPercent, data.DataDiskSummary = resolveDiskUsage(data.DataPath)
 	}
 
 	s.mu.RLock()
@@ -133,6 +103,23 @@ func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request) {
 		data.RAMPercent = pct
 	}
 
+	if len(data.Instances) == 0 && s.catalog() != nil {
+		if allGames, listErr := s.catalog().ListGames(); listErr == nil {
+			var regularGames, customGames []core.GameManifest
+			for _, g := range allGames {
+				if g.ID == "dummy" && !s.deps.DevMode {
+					continue
+				}
+				if g.ID == "custom" {
+					customGames = append(customGames, g)
+				} else {
+					regularGames = append(regularGames, g)
+				}
+			}
+			data.CatalogGames = append(regularGames, customGames...)
+		}
+	}
+
 	s.render(w, http.StatusOK, "dashboard.html", data)
 }
 
@@ -176,17 +163,69 @@ type sseInstanceSummary struct {
 	Status           core.InstanceStatus `json:"status"`
 	OnlinePlayers    int                 `json:"online_players"`
 	MaxPlayers       int                 `json:"max_players"`
+	RAMUsageMB       int64               `json:"ram_usage_mb"`
 	RAMReservationMB int64               `json:"ram_reservation_mb"`
+	RAMLimitMB       int64               `json:"ram_limit_mb"`
+	CPUPercent       float64             `json:"cpu_percent"`
 	UpdateAvailable  bool                `json:"update_available"`
 }
 
 type sseStatusPayload struct {
-	HostID      string               `json:"host_id,omitempty"`
-	RAMUsedMB   int64                `json:"ram_used_mb"`
-	RAMTotalMB  int64                `json:"ram_total_mb"`
-	UsableRAMMB int64                `json:"usable_ram_mb"`
-	Instances   []sseInstanceSummary `json:"instances"`
-	Timestamp   string               `json:"timestamp"`
+	HostID          string               `json:"host_id,omitempty"`
+	RAMUsedMB       int64                `json:"ram_used_mb"`
+	RAMTotalMB      int64                `json:"ram_total_mb"`
+	UsableRAMMB     int64                `json:"usable_ram_mb"`
+	RAMPercent      int                  `json:"ram_percent"`
+	CPUPercent      float64              `json:"cpu_percent"`
+	CPUSummary      string               `json:"cpu_summary,omitempty"`
+	DataDiskPercent int                  `json:"data_disk_percent"`
+	DataDiskSummary string               `json:"data_disk_summary,omitempty"`
+	Instances       []sseInstanceSummary `json:"instances"`
+	Timestamp       string               `json:"timestamp"`
+}
+
+const sseInstanceQueryTimeout = 1500 * time.Millisecond
+
+func (s *Server) resolveUsableRAMMB(host *core.Host) int64 {
+	if host == nil || host.RAMTotalMB <= 0 {
+		return 0
+	}
+	if s.deps.Profiler != nil {
+		if rec, recErr := s.deps.Profiler.Recommend(&core.HostProfile{
+			Hostname:    host.Hostname,
+			OSVersion:   host.OSVersion,
+			CPUModel:    host.CPUModel,
+			CPUCores:    host.CPUCores,
+			RAMTotalMB:  host.RAMTotalMB,
+			SwapTotalMB: host.SwapTotalMB,
+		}); recErr == nil && rec != nil && rec.UsableGameRAMMB > 0 {
+			return rec.UsableGameRAMMB
+		}
+	}
+	reserve := int64(2048)
+	if host.RAMTotalMB <= 8192 {
+		reserve = 1536
+	}
+	if host.RAMTotalMB > reserve {
+		return host.RAMTotalMB - reserve
+	}
+	return 0
+}
+
+func resolveDiskUsage(dataPath string) (percent int, summary string) {
+	total, free, dErr := statDiskUsage(dataPath)
+	if dErr != nil || total == 0 {
+		return 0, "—"
+	}
+	usedPct := int(((float64(total) - float64(free)) / float64(total)) * 100.0)
+	if usedPct < 0 {
+		usedPct = 0
+	}
+	if usedPct > 100 {
+		usedPct = 100
+	}
+	return usedPct, fmt.Sprintf("%d%% used (%d GiB free / %d GiB total)",
+		usedPct, free/(1024*1024*1024), total/(1024*1024*1024))
 }
 
 func (s *Server) buildEventsSnapshot(ctx context.Context) sseStatusPayload {
@@ -195,32 +234,78 @@ func (s *Server) buildEventsSnapshot(ctx context.Context) sseStatusPayload {
 	}
 	host, err := s.resolveHost(ctx)
 	hostID := ""
+	dataPath := "/srv/realmkeep/games"
 	if err == nil && host != nil {
 		hostID = host.ID
 		out.HostID = host.ID
 		out.RAMTotalMB = host.RAMTotalMB
+		out.UsableRAMMB = s.resolveUsableRAMMB(host)
+		if host.DataPath != "" {
+			dataPath = host.DataPath
+		}
 	}
+	out.DataDiskPercent, out.DataDiskSummary = resolveDiskUsage(dataPath)
+
 	instances, err := s.svc.ListInstances(ctx, hostID)
 	if err != nil {
 		return out
 	}
-	for _, inst := range instances {
-		item := sseInstanceSummary{
+
+	items := make([]sseInstanceSummary, len(instances))
+	var wg sync.WaitGroup
+	for i, inst := range instances {
+		items[i] = sseInstanceSummary{
 			ID:               inst.ID,
 			Slug:             inst.Slug,
 			Status:           inst.Status,
 			RAMReservationMB: inst.RAMReservationMB,
+			RAMLimitMB:       inst.RAMLimitMB,
 			UpdateAvailable:  inst.UpdateAvailable,
 		}
 		if inst.Status == core.StatusRunning || inst.Status == core.StatusStarting {
 			out.RAMUsedMB += inst.RAMReservationMB
+			wg.Add(1)
+			go func(idx int, instID string) {
+				defer wg.Done()
+				qCtx, cancel := context.WithTimeout(ctx, sseInstanceQueryTimeout)
+				defer cancel()
+				if _, _, stats, players, stErr := s.svc.GetInstanceStatus(qCtx, instID); stErr == nil {
+					if stats != nil {
+						items[idx].RAMUsageMB = stats.MemoryUsageMB
+						items[idx].CPUPercent = stats.CPUPercent
+					}
+					if players != nil {
+						items[idx].OnlinePlayers = players.Online
+						items[idx].MaxPlayers = players.Max
+					}
+				}
+			}(i, inst.ID)
 		}
-		if _, _, _, players, stErr := s.svc.GetInstanceStatus(ctx, inst.ID); stErr == nil && players != nil {
-			item.OnlinePlayers = players.Online
-			item.MaxPlayers = players.Max
-		}
-		out.Instances = append(out.Instances, item)
 	}
+	wg.Wait()
+
+	runningCount := 0
+	var totalCPU float64
+	for _, item := range items {
+		if item.Status == core.StatusRunning || item.Status == core.StatusStarting {
+			runningCount++
+			totalCPU += item.CPUPercent
+		}
+	}
+	out.CPUPercent = totalCPU
+	if runningCount > 0 {
+		out.CPUSummary = fmt.Sprintf("%.1f%% (%d running)", totalCPU, runningCount)
+	} else {
+		out.CPUSummary = "0.0% (0 running)"
+	}
+	if out.RAMTotalMB > 0 {
+		pct := int((float64(out.RAMUsedMB) / float64(out.RAMTotalMB)) * 100.0)
+		if pct > 100 {
+			pct = 100
+		}
+		out.RAMPercent = pct
+	}
+	out.Instances = items
 	return out
 }
 

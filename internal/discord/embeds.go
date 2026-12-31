@@ -237,7 +237,10 @@ func (b *Bot) queryRunningPlayersBounded(ctx context.Context, svc *core.Service,
 
 func buildStatusComponents(instances []core.Instance) []discordgo.MessageComponent {
 	if len(instances) == 0 {
-		return nil
+		// Must be a non-nil empty slice: MessageEdit marshals a nil slice as
+		// "components": null, which Discord treats as "leave unchanged" and
+		// would leave stale Wake/Join buttons on the status message.
+		return []discordgo.MessageComponent{}
 	}
 
 	const maxRows = 5

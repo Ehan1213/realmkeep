@@ -15,6 +15,7 @@ type composeDoc struct {
 		Image          string            `yaml:"image"`
 		ContainerName  string            `yaml:"container_name"`
 		Restart        string            `yaml:"restart"`
+		Command        string            `yaml:"command"`
 		Ports          []string          `yaml:"ports"`
 		Environment    map[string]string `yaml:"environment"`
 		Volumes        []string          `yaml:"volumes"`
@@ -35,7 +36,7 @@ func TestNewRegistryAndListGames(t *testing.T) {
 		t.Fatalf("ListGames() error = %v", err)
 	}
 
-	wantIDs := []string{"dragonwilds", "dummy", "minecraft", "palworld"}
+	wantIDs := []string{"custom", "dragonwilds", "dummy", "minecraft", "palworld"}
 	if len(games) != len(wantIDs) {
 		t.Fatalf("got %d games, want %d", len(games), len(wantIDs))
 	}
@@ -491,5 +492,112 @@ func TestRenderComposePinnedDigestAndMinecraftFixes(t *testing.T) {
 	}
 	if docBare.Services["mc-bare"].Image != "itzg/minecraft-server:latest" {
 		t.Fatalf("bare sha256 should not override image; got %q", docBare.Services["mc-bare"].Image)
+	}
+}
+
+func TestCustomAdapterAndMinecraftAutoMemory(t *testing.T) {
+	reg, err := NewRegistry()
+	if err != nil {
+		t.Fatalf("NewRegistry() error = %v", err)
+	}
+
+	// Custom adapter requires IMAGE.
+	if err := reg.ValidateConfig("custom", map[string]string{}); !errors.Is(err, core.ErrInvalidInput) {
+		t.Fatalf("expected ErrInvalidInput for custom missing IMAGE, got %v", err)
+	}
+	if err := reg.ValidateConfig("custom", map[string]string{"IMAGE": "cm2network/valheim:latest"}); err != nil {
+		t.Fatalf("expected valid custom config, got %v", err)
+	}
+
+	renderedCustom, err := reg.RenderCompose("custom", core.ComposeRenderParams{
+		Instance: core.Instance{
+			Slug:             "valheim-1",
+			Image:            "cm2network/valheim:latest",
+			DataDir:          "/srv/realmkeep/games/valheim-1/data",
+			RAMReservationMB: 2048,
+			RAMLimitMB:       4096,
+			CPULimit:         2.0,
+		},
+		Ports: []core.PortAllocation{
+			{Purpose: "custom-2456-udp", Protocol: "udp", HostPort: 2456, ContainerPort: 2456, BindAddr: "0.0.0.0"},
+			{Purpose: "internal-9000-tcp", Protocol: "tcp", HostPort: 9000, ContainerPort: 9000, BindAddr: "127.0.0.1"},
+		},
+		Config: map[string]string{
+			"IMAGE":     "cm2network/valheim:latest",
+			"DATA_PATH": "/config",
+			"COMMAND":   "./start_server.sh",
+		},
+		Env: map[string]string{
+			"SERVER_NAME": "Valheim Realm",
+		},
+		PUID: 1000,
+		PGID: 1000,
+	})
+	if err != nil {
+		t.Fatalf("RenderCompose(custom) error = %v", err)
+	}
+	var customDoc composeDoc
+	if err := yaml.Unmarshal(renderedCustom, &customDoc); err != nil {
+		t.Fatalf("unmarshal custom compose: %v\n%s", err, string(renderedCustom))
+	}
+	csvc := customDoc.Services["valheim-1"]
+	if csvc.Image != "cm2network/valheim:latest" {
+		t.Errorf("custom image = %q, want cm2network/valheim:latest", csvc.Image)
+	}
+	if csvc.Restart != "no" {
+		t.Errorf("custom restart = %q, want \"no\"", csvc.Restart)
+	}
+	if csvc.Command != "./start_server.sh" {
+		t.Errorf("custom command = %q, want ./start_server.sh", csvc.Command)
+	}
+	if !containsString(csvc.Volumes, "/srv/realmkeep/games/valheim-1/data:/config") {
+		t.Errorf("custom volumes = %v, want /srv/realmkeep/games/valheim-1/data:/config", csvc.Volumes)
+	}
+	if !containsString(csvc.Ports, "0.0.0.0:2456:2456/udp") || !containsString(csvc.Ports, "127.0.0.1:9000:9000/tcp") {
+		t.Errorf("custom ports = %v", csvc.Ports)
+	}
+	if _, leaked := csvc.Environment["IMAGE"]; leaked {
+		t.Errorf("custom IMAGE config leaked into container environment")
+	}
+	if _, leaked := csvc.Environment["PORTS"]; leaked {
+		t.Errorf("custom PORTS config leaked into container environment")
+	}
+	if csvc.Environment["SERVER_NAME"] != "Valheim Realm" {
+		t.Errorf("custom env SERVER_NAME = %q, want Valheim Realm", csvc.Environment["SERVER_NAME"])
+	}
+
+	// Minecraft MEMORY: auto derivation cases.
+	memCases := []struct {
+		ramLimitMB int64
+		wantMem    string
+	}{
+		{4096, "3G"},
+		{3584, "2560M"},
+		{2048, "1G"},
+		{1536, "1G"},
+		{1024, "512M"},
+		{512, "512M"},
+	}
+	for _, tc := range memCases {
+		renderedMC, err := reg.RenderCompose("minecraft", core.ComposeRenderParams{
+			Instance: core.Instance{
+				Slug:             "mc-auto",
+				DataDir:          "/srv/realmkeep/games/mc-auto/data",
+				RAMReservationMB: tc.ramLimitMB,
+				RAMLimitMB:       tc.ramLimitMB,
+				CPULimit:         2.0,
+			},
+			Config: map[string]string{"EULA": "TRUE", "MEMORY": "auto"},
+		})
+		if err != nil {
+			t.Fatalf("RenderCompose(mc %dMB) error = %v", tc.ramLimitMB, err)
+		}
+		var mcDoc composeDoc
+		if err := yaml.Unmarshal(renderedMC, &mcDoc); err != nil {
+			t.Fatalf("unmarshal mc compose: %v", err)
+		}
+		if got := mcDoc.Services["mc-auto"].Environment["MEMORY"]; got != tc.wantMem {
+			t.Errorf("RAMLimitMB=%d: MEMORY=%q, want %q", tc.ramLimitMB, got, tc.wantMem)
+		}
 	}
 }

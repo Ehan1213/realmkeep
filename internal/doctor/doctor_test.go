@@ -4,6 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net"
+	"net/http"
+	"net/http/httptest"
 	"os/exec"
 	"reflect"
 	"strings"
@@ -882,6 +885,141 @@ func TestRunner_SMART(t *testing.T) {
 		chk := findCheck(t, rep, "smart")
 		if chk.Status != StatusSkip {
 			t.Fatalf("expected skip for virtual-only devices, got %s (%s)", chk.Status, chk.Summary)
+		}
+	})
+}
+
+func TestDefaultPublicIPFunc(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("primary_endpoint_returns_valid_ip", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = w.Write([]byte("  203.0.113.42\n"))
+		}))
+		defer srv.Close()
+
+		fn := publicIPFuncWithEndpoints(srv.Client(), []string{srv.URL})
+		got, err := fn(ctx)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if got != "203.0.113.42" {
+			t.Fatalf("got %q, want 203.0.113.42", got)
+		}
+	})
+
+	t.Run("fallback_on_error_and_invalid_body", func(t *testing.T) {
+		badStatus := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.Error(w, "boom", http.StatusBadGateway)
+		}))
+		defer badStatus.Close()
+
+		badIP := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = w.Write([]byte("not-an-ip"))
+		}))
+		defer badIP.Close()
+
+		good := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = w.Write([]byte("198.51.100.7"))
+		}))
+		defer good.Close()
+
+		fn := publicIPFuncWithEndpoints(good.Client(), []string{badStatus.URL, badIP.URL, good.URL})
+		got, err := fn(ctx)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if got != "198.51.100.7" {
+			t.Fatalf("got %q, want 198.51.100.7", got)
+		}
+	})
+
+	t.Run("all_endpoints_fail", func(t *testing.T) {
+		bad := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = w.Write([]byte("garbage"))
+		}))
+		defer bad.Close()
+
+		fn := publicIPFuncWithEndpoints(bad.Client(), []string{bad.URL})
+		if _, err := fn(ctx); err == nil {
+			t.Fatal("expected error when all endpoints fail")
+		}
+	})
+}
+
+func TestDefaultPortProbeFunc(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("tcp_open_and_closed", func(t *testing.T) {
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("net.Listen: %v", err)
+		}
+		openPort := ln.Addr().(*net.TCPAddr).Port
+
+		go func() {
+			for {
+				conn, acceptErr := ln.Accept()
+				if acceptErr != nil {
+					return
+				}
+				_ = conn.Close()
+			}
+		}()
+
+		probe := DefaultPortProbeFunc(nil)
+		ok, err := probe(ctx, "127.0.0.1", openPort, "tcp")
+		if err != nil || !ok {
+			t.Fatalf("expected open TCP port %d to be reachable, got ok=%v err=%v", openPort, ok, err)
+		}
+
+		// Empty host falls back to publicIPFunc.
+		probeWithIP := DefaultPortProbeFunc(func(context.Context) (string, error) {
+			return "127.0.0.1", nil
+		})
+		ok, err = probeWithIP(ctx, "", openPort, "tcp")
+		if err != nil || !ok {
+			t.Fatalf("expected empty host with publicIPFunc fallback to reach %d, got ok=%v err=%v", openPort, ok, err)
+		}
+
+		// Close listener and verify closed port reports unreachable.
+		_ = ln.Close()
+		ok, err = probe(ctx, "127.0.0.1", openPort, "tcp")
+		if err != nil || ok {
+			t.Fatalf("expected closed TCP port %d to be unreachable, got ok=%v err=%v", openPort, ok, err)
+		}
+	})
+
+	t.Run("udp_open_and_closed", func(t *testing.T) {
+		pc, err := net.ListenPacket("udp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("net.ListenPacket: %v", err)
+		}
+		udpPort := pc.LocalAddr().(*net.UDPAddr).Port
+
+		probe := DefaultPortProbeFunc(nil)
+		ok, err := probe(ctx, "127.0.0.1", udpPort, "udp")
+		if err != nil || !ok {
+			t.Fatalf("expected listening UDP port %d to be open/reachable, got ok=%v err=%v", udpPort, ok, err)
+		}
+
+		_ = pc.Close()
+		ok, err = probe(ctx, "127.0.0.1", udpPort, "udp")
+		if err != nil {
+			t.Fatalf("unexpected error probing closed UDP port %d: %v", udpPort, err)
+		}
+		if ok {
+			t.Fatalf("expected closed loopback UDP port %d to report unreachable via ICMP port unreachable", udpPort)
+		}
+	})
+
+	t.Run("invalid_port_and_protocol", func(t *testing.T) {
+		probe := DefaultPortProbeFunc(nil)
+		if _, err := probe(ctx, "127.0.0.1", 0, "tcp"); err == nil {
+			t.Fatal("expected error for port 0")
+		}
+		if _, err := probe(ctx, "127.0.0.1", 25565, "icmp"); err == nil {
+			t.Fatal("expected error for unsupported protocol icmp")
 		}
 	})
 }

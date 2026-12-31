@@ -25,7 +25,7 @@
         <input type="hidden" name="redirect" value="/traces{{if .StreamQuery}}?{{.StreamQuery}}{{end}}">
         <button class="btn sm {{if .Verbose}}primary{{end}}" type="submit">{{if .Verbose}}Disable Verbose{{else}}Enable Verbose{{end}}</button>
       </form>
-      <form class="inline" method="post" action="/traces/clear">
+      <form class="inline" method="post" action="/traces/clear" data-confirm="Clear all buffered trace events?">
         <button class="btn sm danger" type="submit">Clear Buffer</button>
       </form>
     </div>
@@ -94,7 +94,7 @@
           </td>
           <td class="mono">{{.Source}}</td>
           <td class="mono">{{.Event}}</td>
-          <td class="mono muted">{{if .TraceID}}{{.TraceID}}{{else}}—{{end}}</td>
+          <td class="mono muted">{{if .TraceID}}{{.TraceID}} <button type="button" class="btn sm copy-btn" data-copy="{{.TraceID}}" aria-label="Copy trace ID">Copy</button>{{else}}—{{end}}</td>
           <td>
             <div>{{.Message}}</div>
             {{if .Error}}<div class="mono" style="color:#fca5a5;font-size:0.8rem;">error: {{.Error}}</div>{{end}}

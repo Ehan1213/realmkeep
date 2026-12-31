@@ -42,6 +42,8 @@ type composeTemplateData struct {
 	MemReserve    string
 	CPUs          string
 	DataDir       string
+	DataPath      string
+	Command       string
 }
 
 type catalogEntry struct {
@@ -231,9 +233,21 @@ func (r *Registry) RenderCompose(gameID string, params core.ComposeRenderParams)
 	if image == "" {
 		image = entry.manifest.Image
 	}
+	if image == "" {
+		image = strings.TrimSpace(params.Config["IMAGE"])
+	}
 	if digest := strings.TrimSpace(params.Instance.ImageDigest); isPinnedImageDigest(digest) {
 		image = digest
 	}
+
+	dataPath := strings.TrimSpace(params.Config["DATA_PATH"])
+	if dataPath == "" {
+		dataPath = "/data"
+	}
+	if !strings.HasPrefix(dataPath, "/") {
+		return nil, fmt.Errorf("%w: container DATA_PATH must be an absolute path, got %q", core.ErrInvalidInput, dataPath)
+	}
+	command := strings.TrimSpace(params.Config["COMMAND"])
 
 	ramReserveMB := params.Instance.RAMReservationMB
 	if ramReserveMB <= 0 {
@@ -251,7 +265,7 @@ func (r *Registry) RenderCompose(gameID string, params core.ComposeRenderParams)
 		cpuLimit = 2.0
 	}
 
-	mergedEnv, envPairs, err := buildEnv(entry.manifest, params.Config, params.Env)
+	mergedEnv, envPairs, err := buildEnv(entry.manifest, params.Config, params.Env, ramLimitMB)
 	if err != nil {
 		return nil, err
 	}
@@ -274,6 +288,8 @@ func (r *Registry) RenderCompose(gameID string, params core.ComposeRenderParams)
 		MemReserve:    fmt.Sprintf("%dm", ramReserveMB),
 		CPUs:          strconv.FormatFloat(cpuLimit, 'f', -1, 64),
 		DataDir:       dataDir,
+		DataPath:      dataPath,
+		Command:       command,
 	}
 
 	var buf bytes.Buffer
@@ -385,10 +401,12 @@ func validateManifest(m *core.GameManifest) error {
 	if strings.TrimSpace(m.Name) == "" {
 		return fmt.Errorf("%w: manifest name is required", core.ErrInvalidInput)
 	}
-	if strings.TrimSpace(m.Image) == "" {
+	isCustom := strings.EqualFold(strings.TrimSpace(m.ID), "custom")
+	hasImageField := hasConfigField(m.ConfigSchema, "IMAGE")
+	if strings.TrimSpace(m.Image) == "" && !isCustom && !hasImageField {
 		return fmt.Errorf("%w: manifest image is required", core.ErrInvalidInput)
 	}
-	if len(m.Ports) == 0 {
+	if len(m.Ports) == 0 && !isCustom {
 		return fmt.Errorf("%w: manifest %s must define at least one port", core.ErrInvalidInput, m.ID)
 	}
 	for _, p := range m.Ports {
@@ -469,7 +487,7 @@ func defaultPortAllocations(specs []core.PortSpec) []core.PortAllocation {
 	return out
 }
 
-func buildEnv(m core.GameManifest, cfg, env map[string]string) (map[string]string, []EnvPair, error) {
+func buildEnv(m core.GameManifest, cfg, env map[string]string, ramLimitMB int64) (map[string]string, []EnvPair, error) {
 	merged := make(map[string]string)
 	keyToEnv := make(map[string]string, len(m.ConfigSchema))
 	skippedKeys := make(map[string]bool)
@@ -508,6 +526,9 @@ func buildEnv(m core.GameManifest, cfg, env map[string]string) (map[string]strin
 		if v, ok := merged["EULA"]; ok && strings.EqualFold(strings.TrimSpace(v), "true") {
 			merged["EULA"] = "TRUE"
 		}
+		if mem, ok := merged["MEMORY"]; !ok || strings.TrimSpace(mem) == "" || strings.EqualFold(strings.TrimSpace(mem), "auto") {
+			merged["MEMORY"] = deriveMinecraftMemory(ramLimitMB)
+		}
 	}
 
 	keys := make([]string, 0, len(merged))
@@ -531,6 +552,35 @@ func buildEnv(m core.GameManifest, cfg, env map[string]string) (map[string]strin
 
 func isPinnedImageDigest(digest string) bool {
 	return validPinnedDigestRe.MatchString(strings.TrimSpace(digest))
+}
+
+func hasConfigField(schema []core.ConfigField, key string) bool {
+	for _, f := range schema {
+		if strings.EqualFold(strings.TrimSpace(f.Key), key) {
+			return true
+		}
+	}
+	return false
+}
+
+func deriveMinecraftMemory(ramLimitMB int64) string {
+	var heapMB int64
+	if ramLimitMB >= 2048 {
+		heapMB = ramLimitMB - 1024
+		if heapMB < 1024 {
+			heapMB = 1024
+		}
+	} else if ramLimitMB > 512 {
+		heapMB = ramLimitMB - 512
+	} else if ramLimitMB > 0 {
+		heapMB = ramLimitMB
+	} else {
+		heapMB = 3072
+	}
+	if heapMB%1024 == 0 {
+		return fmt.Sprintf("%dG", heapMB/1024)
+	}
+	return fmt.Sprintf("%dM", heapMB)
 }
 
 func resolveFieldValue(field core.ConfigField, cfg map[string]string) string {

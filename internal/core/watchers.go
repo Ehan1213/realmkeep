@@ -3,7 +3,10 @@ package core
 import (
 	"context"
 	"fmt"
+	"log"
+	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -14,6 +17,8 @@ const (
 	defaultUpdatePollEvery = 30 * time.Minute
 	defaultDiskPollEvery   = 5 * time.Minute
 	defaultDiskWarnPercent = 85.0
+	defaultBackupPollEvery = 1 * time.Minute
+	defaultBackupHour      = 4
 )
 
 // CheckUpdates checks upstream versions for all instances on hostID (or all hosts if empty),
@@ -178,7 +183,8 @@ func (s *Service) ReconcileAutoStart(ctx context.Context) error {
 }
 
 // StartWatchers launches background loops for idle auto-stop, periodic update checks /
-// apply_update_when_empty, and disk headroom monitoring until ctx is cancelled.
+// apply_update_when_empty, disk headroom monitoring, and automated scheduled daily backups
+// until ctx is cancelled.
 func (s *Service) StartWatchers(ctx context.Context) {
 	idleEvery := s.deps.IdlePollEvery
 	if idleEvery <= 0 {
@@ -198,6 +204,7 @@ func (s *Service) StartWatchers(ctx context.Context) {
 	go s.runIdleWatcher(ctx, idleEvery)
 	go s.runUpdateWatcher(ctx, updateEvery)
 	go s.runDiskWatcher(ctx, diskEvery)
+	go s.runBackupWatcher(ctx, defaultBackupPollEvery)
 	go func() {
 		<-ctx.Done()
 		s.stopAllLogTailers()
@@ -265,10 +272,25 @@ func (s *Service) runUpdateWatcher(ctx context.Context, pollEvery time.Duration)
 
 	updateActor := Actor{Type: ActorSystem, ID: "update-watcher"}
 
+	// Trigger an initial non-blocking update check shortly after daemon boot
+	// without duplicating the first tick when pollEvery is already short (e.g. tests).
+	const bootUpdateCheckDelay = 5 * time.Second
+	var initCh <-chan time.Time
+	if pollEvery > bootUpdateCheckDelay {
+		initTimer := time.NewTimer(bootUpdateCheckDelay)
+		defer initTimer.Stop()
+		initCh = initTimer.C
+	}
+
 	for {
 		select {
 		case <-ctx.Done():
 			return
+		case <-initCh:
+			initCh = nil
+			if s.deps.UpdateChecker != nil {
+				_, _ = s.CheckUpdates(ctx, "")
+			}
 		case <-ticker.C:
 			if s.deps.UpdateChecker != nil {
 				_, _ = s.CheckUpdates(ctx, "")
@@ -366,5 +388,135 @@ func (s *Service) runDiskWatcher(ctx context.Context, pollEvery time.Duration) {
 				}
 			}
 		}
+	}
+}
+
+func (s *Service) runBackupWatcher(ctx context.Context, pollEvery time.Duration) {
+	if pollEvery <= 0 {
+		pollEvery = defaultBackupPollEvery
+	}
+	ticker := time.NewTicker(pollEvery)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			if err := s.RunScheduledBackupsOnce(ctx); err != nil && ctx.Err() == nil {
+				log.Printf("backup-watcher: scheduled backup pass failed: %v", err)
+			}
+		}
+	}
+}
+
+// RunScheduledBackupsOnce evaluates the daily backup schedule settings and, if due for
+// the current day, creates a scheduled backup for each instance whose DataDir exists on disk.
+func (s *Service) RunScheduledBackupsOnce(ctx context.Context) error {
+	if s.deps.BackupDest == nil {
+		return nil
+	}
+
+	// backup.schedule_enabled defaults to "true" when empty/unset; only disabled on explicit "false" / "0".
+	if st, err := s.deps.Store.GetSetting(ctx, "backup.schedule_enabled"); err == nil && st != nil {
+		v := strings.ToLower(strings.TrimSpace(st.Value))
+		if v == "false" || v == "0" {
+			return nil
+		}
+	}
+
+	// backup.schedule_hour defaults to 4 (04:00 local time), valid 0..23.
+	scheduleHour := defaultBackupHour
+	if st, err := s.deps.Store.GetSetting(ctx, "backup.schedule_hour"); err == nil && st != nil {
+		if v, convErr := strconv.Atoi(strings.TrimSpace(st.Value)); convErr == nil && v >= 0 && v <= 23 {
+			scheduleHour = v
+		}
+	}
+
+	now := s.now()
+	if now.Hour() < scheduleHour {
+		return nil
+	}
+
+	today := now.Format("2006-01-02")
+	if st, err := s.deps.Store.GetSetting(ctx, "backup.last_scheduled_date"); err == nil && st != nil {
+		if strings.TrimSpace(st.Value) == today {
+			return nil
+		}
+	}
+
+	retentionOverride := 0
+	if st, err := s.deps.Store.GetSetting(ctx, "backup.retention_count"); err == nil && st != nil {
+		if v, convErr := strconv.Atoi(strings.TrimSpace(st.Value)); convErr == nil && v > 0 {
+			retentionOverride = v
+		}
+	}
+
+	instances, err := s.deps.Store.ListInstances(ctx, "")
+	if err != nil {
+		return err
+	}
+
+	backupActor := Actor{Type: ActorSystem, ID: "backup-watcher"}
+	for _, inst := range instances {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if strings.TrimSpace(inst.DataDir) == "" {
+			continue
+		}
+		if _, statErr := os.Stat(inst.DataDir); statErr != nil {
+			continue
+		}
+
+		if _, bkpErr := s.BackupInstance(ctx, backupActor, inst.ID, BackupKindScheduled, "daily"); bkpErr != nil {
+			log.Printf("backup-watcher: scheduled backup failed for %s (%s): %v", inst.Slug, inst.ID, bkpErr)
+			continue
+		}
+
+		if retentionOverride > 0 {
+			s.pruneBackupsToLimit(ctx, &inst, retentionOverride)
+		}
+	}
+
+	return s.deps.Store.SetSetting(ctx, Setting{
+		Key:   "backup.last_scheduled_date",
+		Value: today,
+	})
+}
+
+func (s *Service) pruneBackupsToLimit(ctx context.Context, inst *Instance, keepLast int) {
+	if s.deps.BackupDest == nil || keepLast <= 0 {
+		return
+	}
+	backups, err := s.deps.Store.ListBackups(ctx, inst.ID)
+	if err != nil {
+		return
+	}
+	var nonPinned []Backup
+	for _, b := range backups {
+		if b.ID == inst.LastCheckpointID {
+			continue
+		}
+		tag := strings.ToLower(strings.TrimSpace(b.Tag))
+		if tag == "pinned" || strings.HasPrefix(tag, "pinned-") || strings.HasPrefix(tag, "pinned:") {
+			continue
+		}
+		nonPinned = append(nonPinned, b)
+	}
+	sort.SliceStable(nonPinned, func(i, j int) bool {
+		if !nonPinned[i].CreatedAt.Equal(nonPinned[j].CreatedAt) {
+			return nonPinned[i].CreatedAt.After(nonPinned[j].CreatedAt)
+		}
+		return nonPinned[i].ID > nonPinned[j].ID
+	})
+	if len(nonPinned) <= keepLast {
+		return
+	}
+	for _, b := range nonPinned[keepLast:] {
+		if b.ArchivePath != "" {
+			_ = s.deps.BackupDest.Delete(ctx, b.ArchivePath)
+		}
+		_ = s.deps.Store.DeleteBackup(ctx, b.ID)
 	}
 }

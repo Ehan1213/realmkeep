@@ -3,15 +3,20 @@ package iso
 import (
 	"bytes"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/binary"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 
 	"github.com/Ehan1213/realmkeep/internal/core"
+	"github.com/Ehan1213/realmkeep/internal/usb"
 	"gopkg.in/yaml.v3"
 )
 
@@ -60,7 +65,9 @@ func TestRenderUserDataAndMetaData(t *testing.T) {
 	userStr := string(userRaw)
 	for _, want := range []string{
 		"realmkeep.service",
+		"realmkeep-banner.service",
 		"/etc/realmkeep/realmkeep.yaml",
+		"/srv/realmkeep/games",
 		"ufw default deny incoming",
 		"get.docker.com",
 		"http://mirror.example.com/ubuntu",
@@ -68,6 +75,23 @@ func TestRenderUserDataAndMetaData(t *testing.T) {
 		if !strings.Contains(userStr, want) {
 			t.Fatalf("user-data missing %q", want)
 		}
+	}
+
+	re := regexp.MustCompile(`echo ([A-Za-z0-9+/=]+) \| base64 -d > /etc/systemd/system/realmkeep\.service`)
+	match := re.FindStringSubmatch(userStr)
+	if len(match) != 2 {
+		t.Fatalf("user-data missing base64-encoded realmkeep.service unit")
+	}
+	unitBytes, err := base64.StdEncoding.DecodeString(match[1])
+	if err != nil {
+		t.Fatalf("decode realmkeep.service unit: %v", err)
+	}
+	unitStr := string(unitBytes)
+	if !strings.Contains(unitStr, "--data-dir /srv/realmkeep ") {
+		t.Fatalf("realmkeep.service unit missing standardized --data-dir /srv/realmkeep:\n%s", unitStr)
+	}
+	if strings.Contains(unitStr, "--data-dir /srv/realmkeep/data") {
+		t.Fatalf("realmkeep.service unit must not use /srv/realmkeep/data:\n%s", unitStr)
 	}
 }
 
@@ -156,8 +180,17 @@ func TestWriteCIDATAISOStaticBinaryAndValidation(t *testing.T) {
 	if !bytes.Equal(parsed.files["realmkeep"], binContent) {
 		t.Fatalf("static binary content mismatch in ISO")
 	}
-	if !strings.Contains(string(parsed.files["user-data"]), "cp /cdrom/realmkeep /target/usr/local/bin/realmkeep") {
-		t.Fatalf("expected user-data to copy /cdrom/realmkeep")
+	userDataStr := string(parsed.files["user-data"])
+	for _, want := range []string{
+		"mkdir -p /mnt/cidata",
+		"mount -o ro /dev/disk/by-label/CIDATA /mnt/cidata",
+		"cp /mnt/cidata/realmkeep /target/usr/local/bin/realmkeep",
+		"chmod 0755 /target/usr/local/bin/realmkeep",
+		"umount /mnt/cidata",
+	} {
+		if !strings.Contains(userDataStr, want) {
+			t.Fatalf("expected user-data to contain %q", want)
+		}
 	}
 
 	// Reject invalid filenames.
@@ -232,6 +265,629 @@ func TestWriteCIDATAISOLongFilenamesAndExportedYAML(t *testing.T) {
 	if !strings.Contains(string(parsed.files["user-data"]), "/etc/realmkeep/realmkeep.yaml") {
 		t.Fatalf("expected ExportedYAML command in user-data")
 	}
+}
+
+func TestRenderUserDataAvahiAndDefaultURL(t *testing.T) {
+	userRaw, err := RenderUserData(BuildConfig{
+		Hostname: "lan-box",
+	})
+	if err != nil {
+		t.Fatalf("RenderUserData: %v", err)
+	}
+	userStr := string(userRaw)
+
+	for _, want := range []string{
+		"avahi-daemon",
+		"curtin in-target -- ufw allow 5353/udp",
+		"curtin in-target -- systemctl enable avahi-daemon",
+		DefaultReleaseBinaryURL,
+	} {
+		if !strings.Contains(userStr, want) {
+			t.Fatalf("user-data missing %q:\n%s", want, userStr)
+		}
+	}
+
+	var parsed map[string]any
+	if err := yaml.Unmarshal(userRaw, &parsed); err != nil {
+		t.Fatalf("invalid YAML: %v", err)
+	}
+	ai := parsed["autoinstall"].(map[string]any)
+	pkgs := ai["packages"].([]any)
+	foundAvahi := false
+	for _, p := range pkgs {
+		if p == "avahi-daemon" {
+			foundAvahi = true
+			break
+		}
+	}
+	if !foundAvahi {
+		t.Fatalf("avahi-daemon not found in autoinstall.packages: %v", pkgs)
+	}
+}
+
+func TestRenderUserDataBundleInCDROM(t *testing.T) {
+	userRaw, err := RenderUserData(BuildConfig{
+		Hostname:         "aio-host",
+		StaticBinaryPath: "/tmp/realmkeep",
+		BundleInCDROM:    true,
+	})
+	if err != nil {
+		t.Fatalf("RenderUserData: %v", err)
+	}
+	userStr := string(userRaw)
+
+	if !strings.Contains(userStr, "cp /cdrom/nocloud/realmkeep /target/usr/local/bin/realmkeep") {
+		t.Fatalf("expected /cdrom/nocloud/realmkeep copy command, got:\n%s", userStr)
+	}
+	if !strings.Contains(userStr, "chmod 0755 /target/usr/local/bin/realmkeep") {
+		t.Fatalf("expected chmod 0755 command, got:\n%s", userStr)
+	}
+	if strings.Contains(userStr, "/dev/disk/by-label/CIDATA") {
+		t.Fatalf("BundleInCDROM mode must not mount /dev/disk/by-label/CIDATA:\n%s", userStr)
+	}
+	if strings.Contains(userStr, DefaultReleaseBinaryURL) {
+		t.Fatalf("BundleInCDROM mode with StaticBinaryPath must not use DefaultReleaseBinaryURL:\n%s", userStr)
+	}
+}
+
+func TestPatchGrubCfgForAutoinstall(t *testing.T) {
+	ubuntuGrub := `set timeout=30
+
+loadfont unicode
+
+set menu_color_normal=white/black
+set menu_color_highlight=black/light-gray
+
+menuentry "Try or Install Ubuntu Server" {
+	set gfxpayload=keep
+	linux	/casper/vmlinuz  ---
+	initrd	/casper/initrd
+}
+menuentry "Ubuntu Server with the HWE kernel" {
+	set gfxpayload=keep
+	linux	/casper/hwe-vmlinuz  ---
+	initrd	/casper/hwe-initrd
+}
+menuentry "Ubuntu Server (safe graphics)" {
+	set gfxpayload=keep
+	linux	/casper/vmlinuz nomodeset  ---
+	initrd	/casper/initrd
+}
+`
+	got := PatchGrubCfgForAutoinstall(ubuntuGrub)
+	if !strings.Contains(got, "set timeout=3\n") || strings.Contains(got, "set timeout=30") {
+		t.Fatalf("expected set timeout=3 replacement, got:\n%s", got)
+	}
+	wantLine := `linux	/casper/vmlinuz  autoinstall "ds=nocloud;s=/cdrom/nocloud/" ---`
+	if !strings.Contains(got, wantLine) {
+		t.Fatalf("expected patched first linux line %q, got:\n%s", wantLine, got)
+	}
+	if strings.Count(got, "autoinstall") != 1 {
+		t.Fatalf("expected autoinstall to be injected once, got %d:\n%s", strings.Count(got, "autoinstall"), got)
+	}
+
+	// Idempotent on second pass.
+	gotAgain := PatchGrubCfgForAutoinstall(got)
+	if gotAgain != got {
+		t.Fatalf("PatchGrubCfgForAutoinstall is not idempotent:\nfirst:\n%s\nsecond:\n%s", got, gotAgain)
+	}
+
+	// Prepends timeout when missing.
+	noTimeout := "menuentry \"Try or Install Ubuntu Server\" {\n\tlinux /casper/vmlinuz ---\n}\n"
+	patchedNoTimeout := PatchGrubCfgForAutoinstall(noTimeout)
+	if !strings.HasPrefix(patchedNoTimeout, "set timeout=3\n") {
+		t.Fatalf("expected prepended set timeout=3, got:\n%s", patchedNoTimeout)
+	}
+	if !strings.Contains(patchedNoTimeout, `autoinstall "ds=nocloud;s=/cdrom/nocloud/" ---`) {
+		t.Fatalf("expected autoinstall parameter before ---, got:\n%s", patchedNoTimeout)
+	}
+}
+
+func TestRenderUserDataHDDFallbackAndWiFiSupport(t *testing.T) {
+	userRaw, err := RenderUserData(BuildConfig{
+		Hostname: "old-pc",
+	})
+	if err != nil {
+		t.Fatalf("RenderUserData: %v", err)
+	}
+	if !strings.HasPrefix(string(userRaw), "#cloud-config\n") {
+		t.Fatalf("expected #cloud-config header")
+	}
+
+	var parsed map[string]any
+	if err := yaml.Unmarshal(userRaw, &parsed); err != nil {
+		t.Fatalf("rendered user-data is invalid YAML: %v\n%s", err, string(userRaw))
+	}
+
+	// Verify bootcmd HDD-only fallback logic.
+	bootCmds, ok := parsed["bootcmd"].([]any)
+	if !ok || len(bootCmds) == 0 {
+		t.Fatalf("missing top-level bootcmd in user-data: %#v", parsed["bootcmd"])
+	}
+	bootJoined := fmt.Sprint(bootCmds)
+	for _, want := range []string{
+		"lsblk",
+		"PATH,TYPE,ROTA,TRAN",
+		"/autoinstall.yaml",
+		"sata-cd",
+		"|| true",
+	} {
+		if !strings.Contains(bootJoined, want) {
+			t.Fatalf("bootcmd missing %q:\n%s", want, bootJoined)
+		}
+	}
+
+	ai, ok := parsed["autoinstall"].(map[string]any)
+	if !ok {
+		t.Fatalf("missing autoinstall section")
+	}
+
+	// Verify wpasupplicant is in autoinstall.packages.
+	pkgs, ok := ai["packages"].([]any)
+	if !ok {
+		t.Fatalf("missing autoinstall.packages")
+	}
+	foundWPA := false
+	for _, p := range pkgs {
+		if p == "wpasupplicant" {
+			foundWPA = true
+			break
+		}
+	}
+	if !foundWPA {
+		t.Fatalf("wpasupplicant not found in autoinstall.packages: %v", pkgs)
+	}
+
+	// Verify early-commands contains REALMKEEP_WIFI_V1 trailer + netplan setup.
+	earlyCmds, ok := ai["early-commands"].([]any)
+	if !ok || len(earlyCmds) == 0 {
+		t.Fatalf("missing autoinstall.early-commands")
+	}
+	earlyJoined := fmt.Sprint(earlyCmds)
+	for _, want := range []string{
+		"REALMKEEP_WIFI_V1",
+		"/etc/netplan/90-realmkeep-wifi.yaml",
+		"/cdrom/nocloud/network-config",
+		"netplan",
+		"wl*",
+		"sha256",
+		"|| true",
+	} {
+		if !strings.Contains(earlyJoined, want) {
+			t.Fatalf("early-commands missing %q:\n%s", want, earlyJoined)
+		}
+	}
+
+	// Verify late-commands persists /etc/netplan/90-realmkeep-wifi.yaml to /target.
+	lateCmds, ok := ai["late-commands"].([]any)
+	if !ok || len(lateCmds) == 0 {
+		t.Fatalf("missing autoinstall.late-commands")
+	}
+	lateJoined := fmt.Sprint(lateCmds)
+	for _, want := range []string{
+		"/etc/netplan/90-realmkeep-wifi.yaml",
+		"/target/etc/netplan/90-realmkeep-wifi.yaml",
+		"0600",
+		"|| true",
+	} {
+		if !strings.Contains(lateJoined, want) {
+			t.Fatalf("late-commands missing %q:\n%s", want, lateJoined)
+		}
+	}
+}
+
+func TestBuildCIDATAFilesWithWiFiOptions(t *testing.T) {
+	files, err := BuildCIDATAFiles(BuildConfig{
+		Hostname:     "wifi-node",
+		WiFiSSID:     "HomeNet-5G",
+		WiFiPassword: "super-secret-pass",
+	})
+	if err != nil {
+		t.Fatalf("BuildCIDATAFiles: %v", err)
+	}
+	netRaw, ok := files["network-config"]
+	if !ok {
+		t.Fatalf("expected network-config to be generated when WiFiSSID is set")
+	}
+
+	var netDoc map[string]any
+	if err := yaml.Unmarshal(netRaw, &netDoc); err != nil {
+		t.Fatalf("network-config is invalid YAML: %v\n%s", err, string(netRaw))
+	}
+	if netDoc["version"] != 2 {
+		t.Fatalf("unexpected network-config version: %v", netDoc["version"])
+	}
+	wifis, ok := netDoc["wifis"].(map[string]any)
+	if !ok {
+		t.Fatalf("missing wifis section in network-config: %s", string(netRaw))
+	}
+	allWifi, ok := wifis["all-wifi"].(map[string]any)
+	if !ok {
+		t.Fatalf("missing all-wifi entry in wifis")
+	}
+	aps, ok := allWifi["access-points"].(map[string]any)
+	if !ok {
+		t.Fatalf("missing access-points in all-wifi")
+	}
+	apCfg, ok := aps["HomeNet-5G"].(map[string]any)
+	if !ok || apCfg["password"] != "super-secret-pass" {
+		t.Fatalf("unexpected access-point config: %#v", aps)
+	}
+
+	if _, err := RenderWiFiNetworkConfig("   ", "pw"); !errors.Is(err, core.ErrInvalidInput) {
+		t.Fatalf("expected ErrInvalidInput for blank WiFiSSID, got %v", err)
+	}
+}
+
+func TestRenderUserDataInstallConfigSupport(t *testing.T) {
+	userRaw, err := RenderUserData(BuildConfig{
+		Hostname: "realmkeep",
+	})
+	if err != nil {
+		t.Fatalf("RenderUserData: %v", err)
+	}
+
+	var parsed map[string]any
+	if err := yaml.Unmarshal(userRaw, &parsed); err != nil {
+		t.Fatalf("rendered user-data is invalid YAML: %v\n%s", err, string(userRaw))
+	}
+
+	bootCmds, ok := parsed["bootcmd"].([]any)
+	if !ok || len(bootCmds) < 2 {
+		t.Fatalf("expected at least 2 bootcmd entries (installConfigBootCmd + hddFallbackBootCmd), got %#v", parsed["bootcmd"])
+	}
+	firstBoot := fmt.Sprint(bootCmds[0])
+	secondBoot := fmt.Sprint(bootCmds[1])
+	for _, want := range []string{
+		"REALMKEEP_CONFIG_V1",
+		"TRAILER_SHIFT = 4096",
+		"/run/realmkeep-install-config.json",
+		"hdd_only",
+		"storage_mode",
+		"backup_schedule_enabled",
+		"/etc/hostname",
+		"|| true",
+	} {
+		if !strings.Contains(firstBoot, want) {
+			t.Fatalf("first bootcmd missing %q:\n%s", want, firstBoot)
+		}
+	}
+	if !strings.Contains(secondBoot, "PATH,TYPE,ROTA,TRAN") {
+		t.Fatalf("expected second bootcmd to be hddFallbackBootCmd, got:\n%s", secondBoot)
+	}
+
+	ai := parsed["autoinstall"].(map[string]any)
+	lateCmds, ok := ai["late-commands"].([]any)
+	if !ok || len(lateCmds) == 0 {
+		t.Fatalf("missing autoinstall.late-commands")
+	}
+	lateJoined := fmt.Sprint(lateCmds)
+	for _, want := range []string{
+		"/run/realmkeep-install-config.json",
+		"/target/etc/realmkeep/install-config.json",
+		"chown realmkeep:realmkeep /etc/realmkeep/install-config.json",
+		"0600",
+	} {
+		if !strings.Contains(lateJoined, want) {
+			t.Fatalf("late-commands missing %q:\n%s", want, lateJoined)
+		}
+	}
+	// Autoinstall must never download or install skills/.
+	for _, forbidden := range []string{"realmkeep-skills", "skills.tar.gz", "/skills"} {
+		if strings.Contains(lateJoined, forbidden) {
+			t.Fatalf("late-commands must not download or install skills (found %q):\n%s", forbidden, lateJoined)
+		}
+	}
+}
+
+func TestRenderUserDataBuildTimeInstallConfig(t *testing.T) {
+	backupsOff := false
+	cfg := BuildConfig{
+		InstallConfig: &usb.InstallConfig{
+			Hostname:              "gamebox-01",
+			StorageMode:           usb.StorageHDDOnly,
+			MCPInstallMode:        usb.MCPInstallReadOnly,
+			BackupScheduleEnabled: &backupsOff,
+		},
+	}
+
+	metaRaw, err := RenderMetaData(cfg)
+	if err != nil {
+		t.Fatalf("RenderMetaData: %v", err)
+	}
+	var meta map[string]string
+	if err := yaml.Unmarshal(metaRaw, &meta); err != nil {
+		t.Fatalf("unmarshal meta-data: %v", err)
+	}
+	if meta["local-hostname"] != "gamebox-01" || meta["instance-id"] != "realmkeep-gamebox-01" {
+		t.Fatalf("unexpected meta-data with InstallConfig hostname: %+v", meta)
+	}
+
+	userRaw, err := RenderUserData(cfg)
+	if err != nil {
+		t.Fatalf("RenderUserData: %v", err)
+	}
+	var parsed map[string]any
+	if err := yaml.Unmarshal(userRaw, &parsed); err != nil {
+		t.Fatalf("invalid YAML: %v", err)
+	}
+	ai := parsed["autoinstall"].(map[string]any)
+	ident := ai["identity"].(map[string]any)
+	if ident["hostname"] != "gamebox-01" {
+		t.Fatalf("identity.hostname = %v, want gamebox-01", ident["hostname"])
+	}
+	layout := ai["storage"].(map[string]any)["layout"].(map[string]any)
+	if _, hasMatch := layout["match"]; hasMatch {
+		t.Fatalf("expected storage.layout.match to be omitted for StorageHDDOnly, got %#v", layout)
+	}
+
+	userStr := string(userRaw)
+	re := regexp.MustCompile(`if \[ ! -f /etc/realmkeep/install-config\.json \]; then echo ([A-Za-z0-9+/=]+) \| base64 -d > /etc/realmkeep/install-config\.json`)
+	match := re.FindStringSubmatch(userStr)
+	if len(match) != 2 {
+		t.Fatalf("missing build-time install-config.json fallback in late-commands:\n%s", userStr)
+	}
+	decoded, err := base64.StdEncoding.DecodeString(match[1])
+	if err != nil {
+		t.Fatalf("base64 decode build-time install-config.json: %v", err)
+	}
+	var gotCfg usb.InstallConfig
+	if err := json.Unmarshal(decoded, &gotCfg); err != nil {
+		t.Fatalf("unmarshal build-time install-config.json: %v", err)
+	}
+	if gotCfg.Hostname != "gamebox-01" || gotCfg.StorageMode != usb.StorageHDDOnly || gotCfg.MCPInstallMode != usb.MCPInstallReadOnly || gotCfg.BackupScheduleEnabled == nil || *gotCfg.BackupScheduleEnabled {
+		t.Fatalf("unexpected decoded build-time InstallConfig: %+v", gotCfg)
+	}
+
+	// Reject invalid InstallConfig.
+	_, err = RenderUserData(BuildConfig{
+		InstallConfig: &usb.InstallConfig{Hostname: "INVALID_HOST"},
+	})
+	if !errors.Is(err, core.ErrInvalidInput) {
+		t.Fatalf("expected ErrInvalidInput for invalid InstallConfig, got %v", err)
+	}
+}
+
+func TestInstallConfigBootCmdExecution(t *testing.T) {
+	if _, err := exec.LookPath("python3"); err != nil {
+		t.Skip("python3 not available")
+	}
+	if err := exec.Command("python3", "-c", "import yaml").Run(); err != nil {
+		t.Skip("PyYAML not available in python3")
+	}
+
+	// Render a standard user-data (auto storage with match.ssd: true, hostname: realmkeep).
+	userRaw, err := RenderUserData(BuildConfig{Hostname: "realmkeep"})
+	if err != nil {
+		t.Fatalf("RenderUserData: %v", err)
+	}
+	var parsed map[string]any
+	if err := yaml.Unmarshal(userRaw, &parsed); err != nil {
+		t.Fatalf("unmarshal user-data: %v", err)
+	}
+	bootCmds := parsed["bootcmd"].([]any)
+	cmdStr, ok := bootCmds[0].(string)
+	if !ok {
+		t.Fatalf("bootcmd[0] is not a string: %T", bootCmds[0])
+	}
+
+	// Build a real base ISO9660 image with a valid PVD.
+	var baseISO bytes.Buffer
+	if err := BuildCIDATAISO(&baseISO, BuildConfig{Hostname: "realmkeep"}); err != nil {
+		t.Fatalf("BuildCIDATAISO: %v", err)
+	}
+	isoBytes := baseISO.Bytes()
+
+	buildDiskImage := func(t *testing.T, trailer []byte) string {
+		t.Helper()
+		imgPath := filepath.Join(t.TempDir(), "usb.img")
+		if trailer == nil {
+			if err := os.WriteFile(imgPath, isoBytes, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			return imgPath
+		}
+		cfgOff := usb.InstallConfigTrailerOffset(int64(len(isoBytes)))
+		buf := make([]byte, cfgOff+int64(len(trailer)))
+		copy(buf, isoBytes)
+		// Also place a Wi-Fi trailer in the Wi-Fi slot to verify coexistence.
+		wifiTrailer, err := usb.EncodeWiFiTrailer(usb.WiFiConfig{SSID: "LabWiFi", Password: "secret"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		copy(buf[usb.WiFiTrailerOffset(int64(len(isoBytes))):], wifiTrailer)
+		copy(buf[cfgOff:], trailer)
+		if err := os.WriteFile(imgPath, buf, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return imgPath
+	}
+
+	runBootCmd := func(t *testing.T, imgPath string) (outJSONPath, autoinstallPath, etcHostnamePath string) {
+		t.Helper()
+		dir := t.TempDir()
+		outJSONPath = filepath.Join(dir, "realmkeep-install-config.json")
+		autoinstallPath = filepath.Join(dir, "autoinstall.yaml")
+		etcHostnamePath = filepath.Join(dir, "hostname")
+		if err := os.WriteFile(autoinstallPath, userRaw, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(etcHostnamePath, []byte("realmkeep\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		cmd := exec.Command("sh", "-c", cmdStr)
+		cmd.Env = append(os.Environ(),
+			"REALMKEEP_SCAN_DEVICE="+imgPath,
+			"REALMKEEP_AUTOINSTALL_PATHS="+autoinstallPath,
+			"REALMKEEP_ETC_HOSTNAME="+etcHostnamePath,
+			"REALMKEEP_INSTALL_CONFIG_OUT="+outJSONPath,
+		)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("installConfigBootCmd failed: %v\noutput: %s", err, string(out))
+		}
+		return outJSONPath, autoinstallPath, etcHostnamePath
+	}
+
+	t.Run("hdd_only_and_hostname_and_backups_false", func(t *testing.T) {
+		backupsOff := false
+		wantCfg := usb.InstallConfig{
+			Hostname:              "retro-pc",
+			StorageMode:           usb.StorageHDDOnly,
+			MCPInstallMode:        usb.MCPInstallOperator,
+			BackupScheduleEnabled: &backupsOff,
+		}
+		trailer, err := usb.EncodeInstallConfigTrailer(wantCfg)
+		if err != nil {
+			t.Fatalf("EncodeInstallConfigTrailer: %v", err)
+		}
+		imgPath := buildDiskImage(t, trailer)
+		outJSONPath, autoinstallPath, etcHostnamePath := runBootCmd(t, imgPath)
+
+		info, err := os.Stat(outJSONPath)
+		if err != nil {
+			t.Fatalf("expected %s to exist: %v", outJSONPath, err)
+		}
+		if perm := info.Mode().Perm(); perm != 0o600 {
+			t.Fatalf("install-config.json mode = %o, want 0600", perm)
+		}
+		rawJSON, err := os.ReadFile(outJSONPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var rawMap map[string]any
+		if err := json.Unmarshal(rawJSON, &rawMap); err != nil {
+			t.Fatalf("invalid JSON written to %s: %v", outJSONPath, err)
+		}
+		if _, hasSHA := rawMap["sha256"]; hasSHA {
+			t.Fatalf("install-config.json should not include trailer sha256 wrapper: %s", string(rawJSON))
+		}
+		var gotCfg usb.InstallConfig
+		if err := json.Unmarshal(rawJSON, &gotCfg); err != nil {
+			t.Fatalf("unmarshal InstallConfig: %v", err)
+		}
+		if gotCfg.Hostname != wantCfg.Hostname || gotCfg.StorageMode != wantCfg.StorageMode || gotCfg.MCPInstallMode != wantCfg.MCPInstallMode || gotCfg.BackupScheduleEnabled == nil || *gotCfg.BackupScheduleEnabled != false {
+			t.Fatalf("got InstallConfig %+v, want %+v", gotCfg, wantCfg)
+		}
+
+		patchedRaw, err := os.ReadFile(autoinstallPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.HasPrefix(string(patchedRaw), "#cloud-config\n") {
+			t.Fatalf("patched autoinstall.yaml lost #cloud-config header")
+		}
+		var patched map[string]any
+		if err := yaml.Unmarshal(patchedRaw, &patched); err != nil {
+			t.Fatalf("patched autoinstall.yaml is invalid YAML: %v", err)
+		}
+		ai := patched["autoinstall"].(map[string]any)
+		if gotHost := ai["identity"].(map[string]any)["hostname"]; gotHost != "retro-pc" {
+			t.Fatalf("patched identity.hostname = %v, want retro-pc", gotHost)
+		}
+		layout := ai["storage"].(map[string]any)["layout"].(map[string]any)
+		if _, hasMatch := layout["match"]; hasMatch {
+			t.Fatalf("expected storage.layout.match to be stripped for hdd_only, got %#v", layout)
+		}
+
+		hostBytes, err := os.ReadFile(etcHostnamePath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(hostBytes) != "retro-pc\n" {
+			t.Fatalf("/etc/hostname = %q, want %q", string(hostBytes), "retro-pc\n")
+		}
+	})
+
+	t.Run("auto_storage_preserves_ssd_match", func(t *testing.T) {
+		backupsOn := true
+		wantCfg := usb.InstallConfig{
+			Hostname:              "ssd-box",
+			StorageMode:           usb.StorageAuto,
+			MCPInstallMode:        usb.MCPInstallReadOnly,
+			BackupScheduleEnabled: &backupsOn,
+		}
+		trailer, err := usb.EncodeInstallConfigTrailer(wantCfg)
+		if err != nil {
+			t.Fatalf("EncodeInstallConfigTrailer: %v", err)
+		}
+		imgPath := buildDiskImage(t, trailer)
+		outJSONPath, autoinstallPath, _ := runBootCmd(t, imgPath)
+
+		if _, err := os.Stat(outJSONPath); err != nil {
+			t.Fatalf("expected %s to exist: %v", outJSONPath, err)
+		}
+		patchedRaw, err := os.ReadFile(autoinstallPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var patched map[string]any
+		if err := yaml.Unmarshal(patchedRaw, &patched); err != nil {
+			t.Fatalf("patched autoinstall.yaml is invalid YAML: %v", err)
+		}
+		ai := patched["autoinstall"].(map[string]any)
+		if gotHost := ai["identity"].(map[string]any)["hostname"]; gotHost != "ssd-box" {
+			t.Fatalf("patched identity.hostname = %v, want ssd-box", gotHost)
+		}
+		match := ai["storage"].(map[string]any)["layout"].(map[string]any)["match"].(map[string]any)
+		if match["ssd"] != true {
+			t.Fatalf("expected storage.layout.match.ssd to remain true for auto storage, got %#v", match)
+		}
+	})
+
+	t.Run("tampered_checksum_rejected", func(t *testing.T) {
+		trailer, err := usb.EncodeInstallConfigTrailer(usb.InstallConfig{
+			Hostname:    "tampered-pc",
+			StorageMode: usb.StorageHDDOnly,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Tamper with hostname in JSON without updating sha256.
+		tampered := bytes.Replace(trailer, []byte("tampered-pc"), []byte("tampered-xx"), 1)
+		imgPath := buildDiskImage(t, tampered)
+		outJSONPath, autoinstallPath, etcHostnamePath := runBootCmd(t, imgPath)
+
+		if _, err := os.Stat(outJSONPath); !os.IsNotExist(err) {
+			t.Fatalf("expected tampered trailer to be rejected, but %s was created", outJSONPath)
+		}
+		gotAI, err := os.ReadFile(autoinstallPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(gotAI, userRaw) {
+			t.Fatalf("autoinstall.yaml should not be modified for tampered trailer")
+		}
+		gotHost, err := os.ReadFile(etcHostnamePath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(gotHost) != "realmkeep\n" {
+			t.Fatalf("/etc/hostname should not be modified for tampered trailer, got %q", string(gotHost))
+		}
+	})
+
+	t.Run("no_trailer_exits_cleanly", func(t *testing.T) {
+		imgPath := buildDiskImage(t, nil)
+		outJSONPath, autoinstallPath, etcHostnamePath := runBootCmd(t, imgPath)
+
+		if _, err := os.Stat(outJSONPath); !os.IsNotExist(err) {
+			t.Fatalf("expected no %s when no trailer is present", outJSONPath)
+		}
+		gotAI, err := os.ReadFile(autoinstallPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(gotAI, userRaw) {
+			t.Fatalf("autoinstall.yaml should remain untouched when no trailer is present")
+		}
+		gotHost, err := os.ReadFile(etcHostnamePath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(gotHost) != "realmkeep\n" {
+			t.Fatalf("/etc/hostname should remain untouched when no trailer is present, got %q", string(gotHost))
+		}
+	})
 }
 
 type parsedISO struct {
