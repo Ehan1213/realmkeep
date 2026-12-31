@@ -11,10 +11,10 @@ See [homelab_roadmap.md](./homelab_roadmap.md) for the complete architecture and
 **Ubuntu Server LTS (full appliance + Docker + systemd service):**
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/Ehan1213/realmkeep/main/packaging/install.sh | sudo bash
+curl --proto '=https' --tlsv1.2 -LsSf https://github.com/Ehan1213/realmkeep/releases/latest/download/realmkeep-installer.sh | sudo bash
 ```
 
-*(Optional: prefix with `REALMKEEP_INSTALL_SKILLS=1` to also install the companion AI skills pack to `/srv/realmkeep/skills`.)*
+*(Optional: replace `sudo bash` with `sudo REALMKEEP_INSTALL_SKILLS=1 bash` to also install the companion AI skills pack to `/srv/realmkeep/skills`.)*
 
 **Go (`go install`, requires Go 1.26+):**
 
@@ -57,10 +57,10 @@ No Rufus, balenaEtcher, or `xorriso` required. Works on **Windows, macOS, and Li
 Already running Ubuntu Server LTS? Install `realmkeep`, Docker Engine, `avahi-daemon`, and `realmkeep.service` in one line:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/Ehan1213/realmkeep/main/packaging/install.sh | sudo bash
+curl --proto '=https' --tlsv1.2 -LsSf https://github.com/Ehan1213/realmkeep/releases/latest/download/realmkeep-installer.sh | sudo bash
 ```
 
-*(Optional: pass `REALMKEEP_INSTALL_SKILLS=1` to also install the companion AI skills pack to `/srv/realmkeep/skills`.)*
+*(Optional: replace `sudo bash` with `sudo REALMKEEP_INSTALL_SKILLS=1 bash` to also install the companion AI skills pack to `/srv/realmkeep/skills`.)*
 
 Then open **`http://<hostname>.local:8080`** (or `http://<lan-ip>:8080`).
 

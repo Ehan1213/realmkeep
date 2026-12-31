@@ -31,18 +31,21 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Package companion skills bundle
+      - name: Package companion skills bundle and installer script
         run: |
           ROOT_DIR="$(pwd)"
+          cp packaging/install.sh "${ROOT_DIR}/dist/realmkeep-installer.sh"
+          chmod 0755 "${ROOT_DIR}/dist/realmkeep-installer.sh"
           (cd skills && tar -czf "${ROOT_DIR}/dist/realmkeep-skills.tar.gz" *)
-          (cd dist && sha256sum realmkeep-skills.tar.gz >> SHA256SUMS)
+          (cd dist && sha256sum realmkeep-skills.tar.gz realmkeep-installer.sh >> SHA256SUMS)
 
-      - name: Upload skills bundle and updated checksums
+      - name: Upload skills bundle, installer script, and updated checksums
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           gh release upload "${GITHUB_REF_NAME}" \
             dist/realmkeep-skills.tar.gz \
+            dist/realmkeep-installer.sh \
             dist/SHA256SUMS \
             --clobber
 
@@ -250,3 +253,59 @@ jobs:
               realmkeep-installer.iso.part* \
               --clobber
           fi
+
+      - name: Publish install info and download table in release notes
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          REPO="${GITHUB_REPOSITORY}"
+          BASE="https://github.com/${REPO}/releases/download/${TAG}"
+          EXISTING="$(gh release view "${TAG}" --json body --jq '.body')"
+          CHANGELOG="$(python3 -c '
+          import sys
+          body = sys.stdin.read()
+          marker = "## Changelog"
+          idx = body.find(marker)
+          print(body[idx:] if idx >= 0 else body.strip())
+          ' <<< "${EXISTING}")"
+
+          cat > /tmp/release-notes.md <<EOF
+          ## Install realmkeep ${TAG#v}
+
+          ### Ubuntu Server LTS (full appliance + Docker + systemd service)
+
+          \`\`\`sh
+          curl --proto '=https' --tlsv1.2 -LsSf ${BASE}/realmkeep-installer.sh | sudo bash
+          \`\`\`
+
+          *(Optional: replace \`sudo bash\` with \`sudo REALMKEEP_INSTALL_SKILLS=1 bash\` to also install the companion AI skills pack.)*
+
+          ### Install via Go (Go 1.26+)
+
+          \`\`\`sh
+          go install github.com/${REPO}/cmd/realmkeep-usb@${TAG}
+          go install github.com/${REPO}/cmd/realmkeep@${TAG}
+          \`\`\`
+
+          ## Download realmkeep ${TAG#v}
+
+          | File | Platform / Purpose | Checksum |
+          |------|--------------------|----------|
+          | [realmkeep-linux-amd64](${BASE}/realmkeep-linux-amd64) | Linux x86_64 server daemon | [SHA256SUMS](${BASE}/SHA256SUMS) |
+          | [realmkeep-linux-arm64](${BASE}/realmkeep-linux-arm64) | Linux ARM64 server daemon | [SHA256SUMS](${BASE}/SHA256SUMS) |
+          | [realmkeep-usb-windows-amd64.exe](${BASE}/realmkeep-usb-windows-amd64.exe) | Windows x64 USB flasher | [SHA256SUMS](${BASE}/SHA256SUMS) |
+          | [realmkeep-usb-windows-arm64.exe](${BASE}/realmkeep-usb-windows-arm64.exe) | Windows ARM64 USB flasher | [SHA256SUMS](${BASE}/SHA256SUMS) |
+          | [realmkeep-usb-darwin-arm64](${BASE}/realmkeep-usb-darwin-arm64) | Apple Silicon macOS USB flasher | [SHA256SUMS](${BASE}/SHA256SUMS) |
+          | [realmkeep-usb-darwin-amd64](${BASE}/realmkeep-usb-darwin-amd64) | Intel macOS USB flasher | [SHA256SUMS](${BASE}/SHA256SUMS) |
+          | [realmkeep-usb-linux-amd64](${BASE}/realmkeep-usb-linux-amd64) | Linux x86_64 USB flasher | [SHA256SUMS](${BASE}/SHA256SUMS) |
+          | [realmkeep-usb-linux-arm64](${BASE}/realmkeep-usb-linux-arm64) | Linux ARM64 USB flasher | [SHA256SUMS](${BASE}/SHA256SUMS) |
+          | [realmkeep-installer.sh](${BASE}/realmkeep-installer.sh) | Ubuntu Server LTS installer script | [SHA256SUMS](${BASE}/SHA256SUMS) |
+          | [realmkeep-skills.tar.gz](${BASE}/realmkeep-skills.tar.gz) | Companion AI skills pack | [SHA256SUMS](${BASE}/SHA256SUMS) |
+          | [realmkeep-installer.iso.json](${BASE}/realmkeep-installer.iso.json) | Split unattended ISO manifest | [realmkeep-installer.iso.sha256](${BASE}/realmkeep-installer.iso.sha256) |
+
+          ---
+
+          ${CHANGELOG}
+          EOF
+          gh release edit "${TAG}" --notes-file /tmp/release-notes.md
