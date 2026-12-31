@@ -1,11 +1,13 @@
 SHELL := /bin/bash
 GO ?= go
+GOVULNCHECK ?= $(GO) run golang.org/x/vuln/cmd/govulncheck@latest
+GITLEAKS ?= gitleaks
 BIN_DIR := bin
 VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
 DEV_DATA_DIR ?= $(CURDIR)/.dev-data
 LISTEN_ADDR ?= 127.0.0.1:8080
 
-.PHONY: help build build-dummy dev dev-dummy dummy-image test-unit test-e2e test-e2e-container test-iso test-real-games test-discord-live tidy fmt vet clean
+.PHONY: help build build-dummy dev dev-dummy dummy-image test-unit test-e2e test-e2e-container test-iso test-real-games test-discord-live tidy fmt vet vulncheck gitleaks sec-check clean
 
 help:
 	@echo "realmkeep targets:"
@@ -20,6 +22,9 @@ help:
 	@echo "  make build            Build $(BIN_DIR)/realmkeep and $(BIN_DIR)/dummy-game"
 	@echo "  make dummy-image      Build realmkeep/dummy-game:dev container image"
 	@echo "  make vet              Run go vet across all packages"
+	@echo "  make vulncheck        Run govulncheck across all packages"
+	@echo "  make gitleaks         Scan repository and git history for secrets with gitleaks"
+	@echo "  make sec-check        Run vulncheck and gitleaks security checks"
 	@echo "  make fmt              Format Go source files"
 	@echo "  make clean            Remove build outputs and local dev data"
 
@@ -72,6 +77,18 @@ fmt:
 
 vet:
 	$(GO) vet -tags=e2e ./...
+
+vulncheck:
+	$(GOVULNCHECK) ./...
+
+gitleaks:
+	@if command -v $(GITLEAKS) >/dev/null 2>&1; then \
+		$(GITLEAKS) detect --source . --no-banner --redact; \
+	else \
+		$(GO) run github.com/gitleaks/gitleaks/v8@latest detect --source . --no-banner --redact; \
+	fi
+
+sec-check: vulncheck gitleaks
 
 clean:
 	rm -rf $(BIN_DIR) $(DEV_DATA_DIR)
