@@ -6,6 +6,28 @@ See [homelab_roadmap.md](./homelab_roadmap.md) for the complete architecture and
 
 ---
 
+## Install
+
+**Ubuntu Server LTS (full appliance + Docker + systemd service):**
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/Ehan1213/realmkeep/main/packaging/install.sh | sudo bash
+```
+
+*(Optional: prefix with `REALMKEEP_INSTALL_SKILLS=1` to also install the companion AI skills pack to `/srv/realmkeep/skills`.)*
+
+**Go (`go install`, requires Go 1.26+):**
+
+```bash
+# USB creator & flasher (Windows / macOS / Linux)
+go install github.com/Ehan1213/realmkeep/cmd/realmkeep-usb@latest
+
+# Full realmkeep CLI & daemon
+go install github.com/Ehan1213/realmkeep/cmd/realmkeep@latest
+```
+
+---
+
 ## Quickstart: Turn an Old PC Into a Gaming Server (~10 Minutes)
 
 ### Option 1: Built-In USB Creator & Flasher (Recommended — Zero Extra Tools)
